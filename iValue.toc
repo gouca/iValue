@@ -1,0 +1,17 @@
+## Interface: 16001
+## Title: iValue
+## Notes: Lightweight account-wide inventory and wealth tracker for WoW Forever.
+## License: MIT
+## Copyright: Copyright (c) 2026 gouca (Gou Cat)
+## Version: 1.0.0
+## SavedVariables: iValueDB
+## OptionalDeps: Auctionator
+
+Core.lua
+Database.lua
+Inventory.lua
+Pricing.lua
+Transactions.lua
+Scanner.lua
+Export.lua
+UI.lua
