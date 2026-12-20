@@ -1,3 +1,10 @@
+
+<p align="left">
+  <img src="iValue-logo-128.png" alt="iValue Logo" width="96" height="96" />
+</p>
+
+# iValue
+
 ## Download & Installation
 
 1. **[Download iValue.zip (Latest Release)](https://github.com/gouca/iValue/releases/latest/download/iValue.zip)**
