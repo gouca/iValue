@@ -6,11 +6,17 @@ ns.Transactions = Transactions
 -- Slots 1..6 are tradable; slot 7 (TRADE_ENCHANT_SLOT) is "Will Not Be Traded".
 local MAX_TRADABLE_SLOTS = 6
 local PENDING_TRADE_TIMEOUT = 4.0
+local TEARDOWN_RECOVERY_WINDOW = 1.25
 local INVOICE_EXPIRY_TOLERANCE_SECONDS = 120
+local MAX_TRACE_LINES = 60
 
 -------------------------------------------------------------------------------
 -- Helpers
 -------------------------------------------------------------------------------
+
+local function nowClock()
+    return (type(GetTime) == "function" and GetTime()) or 0
+end
 
 local function parseItemIDFromLink(link)
     if not ns.IsReadableString(link) then
@@ -29,6 +35,17 @@ local function parseItemIDFromLink(link)
     return nil
 end
 
+local function parseItemNameFromLink(link)
+    if not ns.IsReadableString(link) then
+        return nil
+    end
+    local bracketName = link:match("|h%[(.-)%]|h")
+    if ns.IsReadableString(bracketName) then
+        return bracketName
+    end
+    return nil
+end
+
 local function getTradePartnerName()
     if type(UnitName) ~= "function" then
         return nil
@@ -37,7 +54,13 @@ local function getTradePartnerName()
     if not ok or not ns.IsReadableString(first) then
         return nil
     end
-    if ns.IsReadableString(second) and not string.find(first, second, 1, true) then
+    if first == UNKNOWNOBJECT or first == UNKNOWN then
+        return nil
+    end
+    if ns.IsReadableString(second)
+        and not string.find(first, " ", 1, true)
+        and not string.find(first, second, 1, true)
+    then
         return first .. " " .. second
     end
     return first
@@ -54,7 +77,121 @@ local function registerEventIfValid(frame, eventName)
     return true
 end
 
+local function readTradeMoney(isPlayer)
+    local fn
+    if isPlayer then
+        fn = (type(GetPlayerTradeMoney) == "function" and GetPlayerTradeMoney)
+            or (C_TradeInfo and type(C_TradeInfo.GetPlayerTradeMoney) == "function" and C_TradeInfo.GetPlayerTradeMoney)
+    else
+        fn = (type(GetTargetTradeMoney) == "function" and GetTargetTradeMoney)
+            or (C_TradeInfo and type(C_TradeInfo.GetTargetTradeMoney) == "function" and C_TradeInfo.GetTargetTradeMoney)
+    end
+    if type(fn) ~= "function" then
+        return 0
+    end
+    local ok, m = pcall(fn)
+    if ok and ns.IsReadableNumber(m) and m >= 0 then
+        return m
+    end
+    return 0
+end
+
+local function cloneItemList(items)
+    local out = {}
+    if type(items) ~= "table" then
+        return out
+    end
+    for i, it in ipairs(items) do
+        out[i] = {
+            itemID = it.itemID,
+            name = it.name,
+            link = it.link,
+            quantity = it.quantity,
+            unitPrice = it.unitPrice,
+        }
+    end
+    return out
+end
+
+local function cloneTradeSnapshot(t)
+    if type(t) ~= "table" then
+        return nil
+    end
+    return {
+        partner = t.partner,
+        goldGiven = t.goldGiven or 0,
+        goldReceived = t.goldReceived or 0,
+        itemsGiven = cloneItemList(t.itemsGiven),
+        itemsReceived = cloneItemList(t.itemsReceived),
+        skippedConjuredQty = t.skippedConjuredQty or 0,
+    }
+end
+
+local function tradeHasContents(t)
+    if type(t) ~= "table" then
+        return false
+    end
+    if (t.goldGiven or 0) > 0 or (t.goldReceived or 0) > 0 then
+        return true
+    end
+    if type(t.itemsGiven) == "table" and #t.itemsGiven > 0 then
+        return true
+    end
+    if type(t.itemsReceived) == "table" and #t.itemsReceived > 0 then
+        return true
+    end
+    return false
+end
+
+local function sideSignature(money, items)
+    local parts = { tostring(money or 0) }
+    if type(items) == "table" then
+        for _, it in ipairs(items) do
+            local ident = it.link or (it.itemID and ("id:" .. tostring(it.itemID))) or (it.name or "?")
+            parts[#parts + 1] = tostring(it.quantity or 1) .. "x" .. ident
+        end
+    end
+    return table.concat(parts, ";")
+end
+
+local function tradeSignature(t)
+    if type(t) ~= "table" then
+        return "0/0"
+    end
+    return sideSignature(t.goldGiven, t.itemsGiven) .. "/" .. sideSignature(t.goldReceived, t.itemsReceived)
+end
+
+-- Returns true if `after` only removed money/items relative to `before`
+-- (the exact pattern WoW Forever emits during trade teardown after both players accept).
+local function sideOnlyRemoved(beforeMoney, beforeItems, afterMoney, afterItems)
+    if (afterMoney or 0) ~= 0 and (afterMoney or 0) ~= (beforeMoney or 0) then
+        return false
+    end
+    local counts = {}
+    for _, it in ipairs(beforeItems or {}) do
+        local key = it.link or (it.itemID and ("id:" .. tostring(it.itemID))) or (it.name or "?")
+        counts[key] = (counts[key] or 0) + (it.quantity or 1)
+    end
+    for _, it in ipairs(afterItems or {}) do
+        local key = it.link or (it.itemID and ("id:" .. tostring(it.itemID))) or (it.name or "?")
+        counts[key] = (counts[key] or 0) - (it.quantity or 1)
+        if counts[key] < 0 then
+            return false
+        end
+    end
+    return true
+end
+
+local function tradeOnlyRemoved(beforeT, afterT)
+    if not beforeT or not afterT then
+        return false
+    end
+    return sideOnlyRemoved(beforeT.goldGiven, beforeT.itemsGiven, afterT.goldGiven, afterT.itemsGiven)
+        and sideOnlyRemoved(beforeT.goldReceived, beforeT.itemsReceived, afterT.goldReceived, afterT.itemsReceived)
+end
+
 -- Captures tradable slots 1..6 for one side of the trade, excluding conjured items.
+-- Handles random-suffix items whose name may initially be blank while link/itemID is populated.
 local function snapshotTradeSide(isPlayer)
     local infoFn = isPlayer and GetTradePlayerItemInfo or GetTradeTargetItemInfo
     local linkFn = isPlayer and GetTradePlayerItemLink or GetTradeTargetItemLink
@@ -68,35 +205,47 @@ local function snapshotTradeSide(isPlayer)
     local skippedConjuredQty = 0
 
     for slot = 1, MAX_TRADABLE_SLOTS do
-        local okInfo, itemName, _, quantity = pcall(infoFn, slot)
-        if okInfo and ns.IsReadableString(itemName) then
-            local qty = (ns.IsReadableNumber(quantity) and quantity > 0) and quantity or 1
-            local link = nil
-            if type(linkFn) == "function" then
-                local okL, l = pcall(linkFn, slot)
-                if okL and ns.IsReadableString(l) then
-                    link = l
-                end
+        local okInfo, itemName, _, quantity, _, _, _, _, directItemID = pcall(infoFn, slot)
+        local link = nil
+        if type(linkFn) == "function" then
+            local okL, l = pcall(linkFn, slot)
+            if okL and ns.IsReadableString(l) then
+                link = l
+            end
+        end
+
+        local hasName = okInfo and ns.IsReadableString(itemName)
+        local hasQty = okInfo and ns.IsReadableNumber(quantity) and quantity > 0
+        local hasDirectID = okInfo and ns.IsReadableNumber(directItemID) and directItemID > 0
+
+        if hasName or link or hasQty or hasDirectID then
+            local itemID = parseItemIDFromLink(link)
+            if not itemID and hasDirectID then
+                itemID = directItemID
             end
 
-            local itemID = parseItemIDFromLink(link)
+            local resolvedName = hasName and itemName
+                or parseItemNameFromLink(link)
+                or (itemID and ("Item #" .. tostring(itemID)) or "Unknown Item")
+            local qty = hasQty and quantity or 1
 
             if ns.IsConjuredItem({
                 itemID = itemID,
                 link = link,
-                name = itemName,
+                name = resolvedName,
                 tradeSide = sideName,
                 slot = slot,
             }) then
                 skippedConjuredQty = skippedConjuredQty + qty
             else
-                local key = itemID and ("id:" .. itemID) or ("name:" .. itemName)
+                -- Group identical items while keeping distinct random-suffix items separate by link/name.
+                local key = link or (itemID and ("id:" .. tostring(itemID) .. ":" .. resolvedName)) or ("name:" .. resolvedName)
                 local existing = byKey[key]
                 if existing then
                     existing.quantity = existing.quantity + qty
                 else
                     local marketUnit = nil
-                    if ns.Pricing and itemID then
+                    if ns.Pricing and (itemID or link) then
                         local p = ns.Pricing:LookupItem(itemID, link)
                         if ns.IsReadableNumber(p) and p > 0 then
                             marketUnit = p
@@ -105,7 +254,8 @@ local function snapshotTradeSide(isPlayer)
 
                     local entry = {
                         itemID = itemID,
-                        name = itemName,
+                        name = resolvedName,
+                        link = link,
                         quantity = qty,
                         unitPrice = marketUnit,
                     }
@@ -119,25 +269,59 @@ local function snapshotTradeSide(isPlayer)
     return order, skippedConjuredQty
 end
 
+local function matchesGameMessage(arg1, msg, labelGlobal, codeConst)
+    if ns.IsReadableString(labelGlobal) and ns.IsReadableString(msg) and msg == labelGlobal then
+        return true
+    end
+    if ns.IsReadableNumber(labelGlobal) and ns.IsReadableNumber(arg1) and arg1 == labelGlobal then
+        return true
+    end
+    if ns.IsReadableNumber(codeConst) and ns.IsReadableNumber(arg1) and arg1 == codeConst then
+        return true
+    end
+    return false
+end
+
 -------------------------------------------------------------------------------
--- Lifecycle & Direct Trade Two-Phase Capture
--- Verified WoW Forever sequence:
---   Completed: TRADE_SHOW -> ... -> TRADE_ACCEPT_UPDATE -> TRADE_CLOSED (x2) -> UI_INFO_MESSAGE("Trade complete.")
---   IMPORTANT: Trade slot/money APIs already read empty/0 on TRADE_CLOSED,
---   so OnTradeClosed MUST NOT re-read them; it promotes the last open snapshot.
+-- Lifecycle & Direct Trade Capture (Hardened for WoW Forever 1.60.1)
+--
+-- Verified WoW Forever teardown behavior:
+--   When both players accept, WoW may emit TRADE_ACCEPT_UPDATE(0, 0) and/or
+--   item/money-clearing events BEFORE TRADE_CLOSED, followed by
+--   UI_INFO_MESSAGE / CHAT_MSG_SYSTEM ("Trade complete.").
+--
+-- Protections:
+--   1. Ignore TRADE_ACCEPT_UPDATE checkbox resets (player=0, partner=0).
+--   2. Snapshot `acceptedOffer` whenever either side accepts a non-empty offer.
+--   3. Ignore empty TRADE_UPDATE refreshes after acceptance and detect teardown
+--      slot clearing (`tradeOnlyRemoved`) so the accepted offer is preserved.
+--   4. Listen for completion/cancel across UI_INFO_MESSAGE, UI_ERROR_MESSAGE,
+--      and CHAT_MSG_SYSTEM (matching both message text and game error IDs).
 -------------------------------------------------------------------------------
+
+function Transactions:Trace(session, line)
+    if not session or type(session.trace) ~= "table" then
+        return
+    end
+    if #session.trace >= MAX_TRACE_LINES then
+        table.remove(session.trace, 2)
+    end
+    local dt = nowClock() - (session.started or nowClock())
+    session.trace[#session.trace + 1] = string.format("+%.3fs %s", dt, tostring(line))
+end
 
 function Transactions:Init()
     if self.initialized then
         return
     end
     self.initialized = true
-    self.activeTrade = nil
-    self.pendingTrade = nil
-    self.pendingToken = 0
+    self.session = nil
+    self.sessionToken = 0
+    self.lastTraceReport = nil
 
     local frame = CreateFrame("Frame")
     registerEventIfValid(frame, "TRADE_SHOW")
+    registerEventIfValid(frame, "TRADE_UPDATE")
     registerEventIfValid(frame, "TRADE_CLOSED")
     registerEventIfValid(frame, "TRADE_PLAYER_ITEM_CHANGED")
     registerEventIfValid(frame, "TRADE_TARGET_ITEM_CHANGED")
@@ -146,27 +330,33 @@ function Transactions:Init()
     registerEventIfValid(frame, "TRADE_ACCEPT_UPDATE")
     registerEventIfValid(frame, "TRADE_REQUEST_CANCEL")
     registerEventIfValid(frame, "UI_INFO_MESSAGE")
+    registerEventIfValid(frame, "UI_ERROR_MESSAGE")
+    registerEventIfValid(frame, "CHAT_MSG_SYSTEM")
 
     frame:SetScript("OnEvent", function(_, event, arg1, arg2)
         if event == "TRADE_SHOW" then
             self:OnTradeOpened()
 
-        elseif event == "TRADE_PLAYER_ITEM_CHANGED"
+        elseif event == "TRADE_UPDATE"
+            or event == "TRADE_PLAYER_ITEM_CHANGED"
             or event == "TRADE_TARGET_ITEM_CHANGED"
             or event == "TRADE_MONEY_CHANGED"
             or event == "PLAYER_TRADE_MONEY"
             or event == "TRADE_ACCEPT_UPDATE"
         then
-            self:RefreshActiveTrade()
+            self:OnTradeUpdated(event, arg1, arg2)
 
         elseif event == "TRADE_CLOSED" then
             self:OnTradeClosed()
 
         elseif event == "TRADE_REQUEST_CANCEL" then
-            self:CancelPendingTrade()
+            self:FinishSession(false, "TRADE_REQUEST_CANCEL")
 
-        elseif event == "UI_INFO_MESSAGE" then
-            self:OnUIInfoMessage(arg1, arg2)
+        elseif event == "UI_INFO_MESSAGE"
+            or event == "UI_ERROR_MESSAGE"
+            or event == "CHAT_MSG_SYSTEM"
+        then
+            self:OnTradeStatusMessage(event, arg1, arg2)
         end
     end)
 
@@ -174,97 +364,242 @@ function Transactions:Init()
 end
 
 function Transactions:OnTradeOpened()
-    self.pendingTrade = nil
-    self.activeTrade = {
-        partner = getTradePartnerName() or "Unknown",
-        goldGiven = 0,
-        goldReceived = 0,
-        itemsGiven = {},
-        itemsReceived = {},
-        skippedConjuredQty = 0,
+    if self.session then
+        self:FinishSession(false, "Superseded by new TRADE_SHOW")
+    end
+
+    self.sessionToken = (self.sessionToken or 0) + 1
+    local s = {
+        token = self.sessionToken,
+        started = nowClock(),
+        closed = false,
+        closedAt = nil,
+        accepted = false,
+        acceptedOffer = nil,
+        lastNonEmptyTrade = nil,
+        lastNonEmptyAt = nil,
+        key = "0/0",
+        trade = {
+            partner = getTradePartnerName() or "Unknown",
+            goldGiven = 0,
+            goldReceived = 0,
+            itemsGiven = {},
+            itemsReceived = {},
+            skippedConjuredQty = 0,
+        },
+        trace = {},
     }
-    self:RefreshActiveTrade()
+    self.session = s
+    self:Trace(s, "TRADE_SHOW partner=" .. tostring(s.trade.partner))
+    self:OnTradeUpdated("TRADE_SHOW", nil, nil)
 end
 
-function Transactions:RefreshActiveTrade()
-    if not self.activeTrade then
+function Transactions:OnTradeUpdated(event, arg1, arg2)
+    local s = self.session
+    if not s or s.closed then
         return
+    end
+
+    local isAccept = (event == "TRADE_ACCEPT_UPDATE")
+    if isAccept then
+        local checked = (arg1 == true or arg1 == 1 or arg2 == true or arg2 == 1)
+        self:Trace(s, "TRADE_ACCEPT_UPDATE p=" .. ns.SafeToString(arg1) .. " t=" .. ns.SafeToString(arg2))
+        -- Checkbox reset (0, 0) often fires during teardown when slots are already cleared.
+        if not checked then
+            self:Trace(s, "Checkboxes cleared; keeping prior offer")
+            return
+        end
+    elseif event ~= "TRADE_SHOW" then
+        self:Trace(s, event)
     end
 
     local partner = getTradePartnerName()
     if partner then
-        self.activeTrade.partner = partner
+        s.trade.partner = partner
     end
 
-    if type(GetPlayerTradeMoney) == "function" then
-        local ok, m = pcall(GetPlayerTradeMoney)
-        if ok and ns.IsReadableNumber(m) and m >= 0 then
-            self.activeTrade.goldGiven = m
-        end
-    end
-    if type(GetTargetTradeMoney) == "function" then
-        local ok, m = pcall(GetTargetTradeMoney)
-        if ok and ns.IsReadableNumber(m) and m >= 0 then
-            self.activeTrade.goldReceived = m
-        end
-    end
+    local goldGiven = readTradeMoney(true)
+    local goldReceived = readTradeMoney(false)
+    local itemsGiven, skipG = snapshotTradeSide(true)
+    local itemsReceived, skipR = snapshotTradeSide(false)
 
-    local given, skipG = snapshotTradeSide(true)
-    local received, skipR = snapshotTradeSide(false)
-    self.activeTrade.itemsGiven = given
-    self.activeTrade.itemsReceived = received
-    self.activeTrade.skippedConjuredQty = (skipG or 0) + (skipR or 0)
-end
+    local snapshot = {
+        partner = s.trade.partner or "Unknown",
+        goldGiven = goldGiven,
+        goldReceived = goldReceived,
+        itemsGiven = itemsGiven,
+        itemsReceived = itemsReceived,
+        skippedConjuredQty = (skipG or 0) + (skipR or 0),
+    }
 
-function Transactions:OnTradeClosed()
-    -- Do NOT call RefreshActiveTrade() here: trade APIs are already cleared on TRADE_CLOSED.
-    -- Only promote activeTrade on the first TRADE_CLOSED so the second does not wipe pendingTrade.
-    if not self.activeTrade then
+    local newKey = tradeSignature(snapshot)
+    local hasOffer = tradeHasContents(snapshot)
+
+    -- Ignore empty refreshes emitted during post-accept teardown.
+    if (event == "TRADE_UPDATE" or isAccept) and not hasOffer and s.accepted then
+        self:Trace(s, "Ignored empty refresh after acceptance")
         return
     end
 
-    self.pendingTrade = self.activeTrade
-    self.activeTrade = nil
+    if s.key ~= newKey then
+        if s.acceptedOffer then
+            if tradeOnlyRemoved(s.acceptedOffer.trade, snapshot) then
+                -- Teardown removes items/money slot-by-slot right after accept; preserve acceptedOffer.
+                s.acceptedOffer.changedAt = s.acceptedOffer.changedAt or nowClock()
+                self:Trace(s, "Offer shrank after accept (possible teardown)")
+            else
+                -- Genuine offer edit (added/swapped item or changed gold amount).
+                s.acceptedOffer = nil
+                self:Trace(s, "Offer modified; cleared prior acceptedOffer")
+            end
+        end
+        s.accepted = false
+        self:Trace(s, string.format(
+            "Offer: gave=%dc/%d item(s) | got=%dc/%d item(s) | partner=%s",
+            goldGiven, #itemsGiven, goldReceived, #itemsReceived, tostring(snapshot.partner)
+        ))
+    end
 
-    self.pendingToken = (self.pendingToken or 0) + 1
-    local myToken = self.pendingToken
+    s.trade = snapshot
+    s.key = newKey
+
+    if hasOffer then
+        s.lastNonEmptyTrade = cloneTradeSnapshot(snapshot)
+        s.lastNonEmptyAt = nowClock()
+    end
+
+    if isAccept then
+        s.accepted = hasOffer
+        if hasOffer and (not s.acceptedOffer or s.acceptedOffer.key ~= newKey) then
+            s.acceptedOffer = {
+                trade = cloneTradeSnapshot(snapshot),
+                key = newKey,
+                changedAt = nil,
+            }
+            self:Trace(s, "Saved acceptedOffer")
+        end
+    end
+end
+
+function Transactions:OnTradeClosed()
+    local s = self.session
+    if not s or s.closed then
+        return
+    end
+
+    s.closed = true
+    s.closedAt = nowClock()
+    self:Trace(s, "TRADE_CLOSED (waiting for completion signal)")
+
+    local myToken = s.token
     if C_Timer and C_Timer.After then
         C_Timer.After(PENDING_TRADE_TIMEOUT, function()
-            if myToken == self.pendingToken then
-                self.pendingTrade = nil
+            if self.session and self.session.token == myToken then
+                self:FinishSession(false, "Timed out waiting for completion message")
             end
         end)
     end
 end
 
-function Transactions:CancelPendingTrade()
-    self.activeTrade = nil
-    self.pendingTrade = nil
-    self.pendingToken = (self.pendingToken or 0) + 1
-end
-
-function Transactions:OnUIInfoMessage(_, msg)
-    if not ns.IsReadableString(msg) then
+function Transactions:OnTradeStatusMessage(event, arg1, arg2)
+    local s = self.session
+    if not s then
+        return
+    end
+    if ns.IsSecret(arg1) or ns.IsSecret(arg2) then
         return
     end
 
-    local isComplete = (ns.IsReadableString(ERR_TRADE_COMPLETE) and msg == ERR_TRADE_COMPLETE)
-        or msg == "Trade complete."
+    local msg = (event == "CHAT_MSG_SYSTEM") and arg1 or arg2
+    local msgKey = nil
+    if type(GetGameMessageInfo) == "function" and type(arg1) == "number" then
+        local okK, k = pcall(GetGameMessageInfo, arg1)
+        if okK and ns.IsReadableString(k) then
+            msgKey = k
+        end
+    end
+
+    local gameErr = (type(Enum) == "table" and type(Enum.GameError) == "table") and Enum.GameError or {}
+    local isComplete = (msgKey == "ERR_TRADE_COMPLETE")
+        or matchesGameMessage(arg1, msg, ERR_TRADE_COMPLETE, LE_GAME_ERR_TRADE_COMPLETE or gameErr.TradeComplete)
+        or (ns.IsReadableString(msg) and msg == "Trade complete.")
 
     if isComplete then
-        local trade = self.pendingTrade or self.activeTrade
-        self:CancelPendingTrade()
-        if trade then
-            self:CommitDirectTrade(trade)
-        end
-    elseif msg == "Trade canceled." then
-        self:CancelPendingTrade()
+        self:Trace(s, event .. " matched TRADE_COMPLETE")
+        self:FinishSession(true, event)
+        return
     end
+
+    local isCancelled = (msgKey == "ERR_TRADE_CANCELLED")
+        or matchesGameMessage(arg1, msg, ERR_TRADE_CANCELLED, LE_GAME_ERR_TRADE_CANCELLED or gameErr.TradeCancelled)
+        or (ns.IsReadableString(msg) and msg == "Trade canceled.")
+
+    if isCancelled then
+        self:Trace(s, event .. " matched TRADE_CANCELLED")
+        self:FinishSession(false, event .. " cancelled")
+    end
+end
+
+function Transactions:FinishSession(completed, reason)
+    local s = self.session
+    if not s then
+        return nil
+    end
+    self.session = nil
+    self.sessionToken = (self.sessionToken or 0) + 1
+
+    local committedTx = nil
+
+    if completed then
+        local chosen = nil
+        local closedAt = s.closedAt or nowClock()
+
+        -- Prefer acceptedOffer if teardown shrank/cleared slots right before TRADE_CLOSED.
+        if s.acceptedOffer
+            and s.acceptedOffer.changedAt
+            and (closedAt - s.acceptedOffer.changedAt) <= TEARDOWN_RECOVERY_WINDOW
+        then
+            chosen = s.acceptedOffer.trade
+            self:Trace(s, "Recovered acceptedOffer after teardown slot clear")
+        elseif tradeHasContents(s.trade) then
+            chosen = s.trade
+        elseif s.acceptedOffer and tradeHasContents(s.acceptedOffer.trade) then
+            chosen = s.acceptedOffer.trade
+            self:Trace(s, "Used acceptedOffer snapshot")
+        elseif s.lastNonEmptyTrade and s.lastNonEmptyAt and (closedAt - s.lastNonEmptyAt) <= TEARDOWN_RECOVERY_WINDOW then
+            chosen = s.lastNonEmptyTrade
+            self:Trace(s, "Recovered lastNonEmptyTrade within teardown window")
+        else
+            chosen = s.trade
+        end
+
+        if chosen and (not chosen.partner or chosen.partner == "Unknown") and s.trade and s.trade.partner then
+            chosen.partner = s.trade.partner
+        end
+
+        if chosen then
+            committedTx = self:CommitDirectTrade(chosen)
+            self:Trace(s, committedTx and ("COMMITTED Tx#" .. tostring(committedTx.id)) or "Skipped commit (empty/conjured-only)")
+        else
+            self:Trace(s, "Skipped commit (no trade snapshot)")
+        end
+    else
+        self:Trace(s, "DISCARDED: " .. tostring(reason or "cancelled"))
+    end
+
+    self.lastTraceReport = {
+        timestamp = time(),
+        completed = completed and true or false,
+        reason = tostring(reason or ""),
+        committedTxID = committedTx and committedTx.id or nil,
+        lines = s.trace,
+    }
+    return committedTx
 end
 
 function Transactions:CommitDirectTrade(trade)
     local hasGold = (trade.goldGiven or 0) > 0 or (trade.goldReceived or 0) > 0
-    local hasItems = (#trade.itemsGiven > 0) or (#trade.itemsReceived > 0)
+    local hasItems = (#(trade.itemsGiven or {}) > 0) or (#(trade.itemsReceived or {}) > 0)
 
     if not hasGold and not hasItems then
         return nil
@@ -279,8 +614,8 @@ function Transactions:CommitDirectTrade(trade)
         partner = trade.partner or "Unknown",
         goldGiven = trade.goldGiven or 0,
         goldReceived = trade.goldReceived or 0,
-        itemsGiven = trade.itemsGiven,
-        itemsReceived = trade.itemsReceived,
+        itemsGiven = trade.itemsGiven or {},
+        itemsReceived = trade.itemsReceived or {},
         conjuredExcluded = (trade.skippedConjuredQty or 0) > 0,
     })
 
@@ -288,6 +623,26 @@ function Transactions:CommitDirectTrade(trade)
         ns.UI:RefreshIfShown()
     end
     return tx
+end
+
+function Transactions:BuildLastTradeDebugReport()
+    local lines = { "=== iValue Last Trade Event Trace (v" .. tostring(ns.VERSION) .. ") ===" }
+    local r = self.lastTraceReport
+    if not r then
+        table.insert(lines, "No direct trade session observed since last login/reload.")
+        return table.concat(lines, "\n")
+    end
+    table.insert(lines, string.format(
+        "Time: %s | Completed: %s | TxID: %s | Reason: %s",
+        ns.FormatTimestamp(r.timestamp),
+        tostring(r.completed),
+        tostring(r.committedTxID or "none"),
+        tostring(r.reason or "")
+    ))
+    for _, line in ipairs(r.lines or {}) do
+        table.insert(lines, "  " .. line)
+    end
+    return table.concat(lines, "\n")
 end
 
 -------------------------------------------------------------------------------

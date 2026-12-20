@@ -2,6 +2,15 @@
 
 All notable changes to **iValue** are documented in this file.
 
+## [1.0.1] - 2026-12-20
+
+### Fixed
+- **Direct Trade Logging on WoW Forever (`1.60.1`):** Fixed a race condition where post-accept teardown events (`TRADE_ACCEPT_UPDATE(0, 0)` and slot-clearing `TRADE_PLAYER_ITEM_CHANGED` / `TRADE_TARGET_ITEM_CHANGED`) emptied the staged offer right before `TRADE_CLOSED`, causing completed direct trades to be silently skipped.
+- **Trade Completion & Item Parsing:** Added `TRADE_UPDATE`, `UI_ERROR_MESSAGE`, `CHAT_MSG_SYSTEM`, game error ID matching (`GetGameMessageInfo` / `LE_GAME_ERR_TRADE_COMPLETE` / `Enum.GameError.TradeComplete`), `C_TradeInfo` money fallbacks, and item-link name/ID fallbacks for random-suffix items.
+
+### Added
+- **`/iv tradedebug`:** Copyable event trace of the most recent direct trade session for fast troubleshooting.
+
 ## [1.0.0] - 2026-12-19
 
 Initial public release of **iValue** for **WoW Forever** (`1.60.1`, Interface `16001`).

@@ -1,7 +1,7 @@
 local ADDON_NAME, ns = ...
 
 ns.NAME = "iValue"
-ns.VERSION = "1.0.0"
+ns.VERSION = "1.0.1"
 
 ns.goldState = {
     settled = false,
@@ -498,6 +498,10 @@ SlashCmdList["IVALUE"] = function(msg)
         ns.UI:ApplyMinimapVisibility()
         ns.UI:UpdateMinimapButtonPosition()
         ns.Print("Window layout, opacity, and minimap button reset to defaults.")
+
+    elseif cmd == "tradedebug" or cmd == "td" then
+        local report = ns.Transactions:BuildLastTradeDebugReport()
+        ns.UI:ShowCopyDialog("iValue Trade Trace (v" .. ns.VERSION .. ")", report)
 
     elseif cmd == "diag" then
         ns.RunDiagnostics()

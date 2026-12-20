@@ -3,7 +3,7 @@
 ## Notes: Lightweight account-wide inventory and wealth tracker for WoW Forever.
 ## License: MIT
 ## Copyright: Copyright (c) 2026 gouca (Gou Cat)
-## Version: 1.0.0
+## Version: 1.0.1
 ## SavedVariables: iValueDB
 ## OptionalDeps: Auctionator
 
