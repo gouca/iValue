@@ -1,6 +1,6 @@
 
 <p align="left">
-  <img src="iValue-logo-128.png" alt="iValue Logo" width="96" height="96" />
+  <img src="iValue/iValue-logo-128.png" alt="iValue Logo" width="96" height="96" />
 </p>
 
 # iValue
