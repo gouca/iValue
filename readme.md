@@ -1,28 +1,8 @@
-# iValue
+## Download & Installation
 
-**A lightweight inventory management suite for WoW Forever.**
-
-## Installation
-
-1. Click **Code → Download ZIP**.
-2. Extract the ZIP archive.
-3. Place the `iValue` folder inside:
-
-   `World of Warcraft\_forever_\Interface\AddOns`
-
-4. Launch the game. Enjoy!
-
-Make sure `iValue.toc` is directly inside the `iValue` folder.
-
-## Usage
-
-Open iValue in-game using either command:
-
-- `/iv`
-- `/ivalue`
-
-Alternatively, click the **iV** button on your minimap.
-
----
-
-© 2026 gouca
+1. **[Download iValue.zip (Latest Release)](https://github.com/gouca/iValue/releases/latest/download/iValue.zip)**
+2. Extract **`iValue.zip`** directly into:
+   `World of Warcraft\_forever_\Interface\AddOns\`
+3. Confirm that `iValue.toc` is located at:
+   `World of Warcraft\_forever_\Interface\AddOns\iValue\iValue.toc`
+4. Launch WoW Forever. Make sure **Auctionator** is installed and run an Auction House scan in-game for accurate item prices.
