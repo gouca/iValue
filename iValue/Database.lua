@@ -3,10 +3,10 @@ local _, ns = ...
 local Database = {}
 ns.Database = Database
 
-local SCHEMA_VERSION = 9
+local SCHEMA_VERSION = 11
 local FALLBACK_REALM = "Forever"
 local SEEN_INVOICE_TTL_SECONDS = 35 * 86400
-local AUTO_PRUNE_EVERY_EXPORTS = 2
+local RETENTION_DAYS = 30
 
 local DEFAULT_UI_LAYOUT = {
     point = "CENTER",
@@ -36,6 +36,7 @@ local DEFAULT_SETTINGS = {
     lastPrunedAt = nil,
     lastAuctionatorUpdateAt = 0,
     nextTxID = 1,
+    installId = nil,
 }
 
 local function copyTable(src)
@@ -106,6 +107,7 @@ function Database:Init()
 
     self:BackfillInitialSnapshots()
     self:PruneSeenInvoices()
+    self:EnsureInstallID()
     self:DeduplicateAHPlaceholderInvoices()
 end
 
@@ -273,36 +275,128 @@ end
 --   - Clears exported transactions (preserves seenInvoices so unlooted AH mail won't duplicate)
 --   - Keeps only the latest 1 calendar day in itemHistory as baseline for Mayday movers
 --   - Removes orphaned entries from itemCatalog
-function Database:PruneHistoricalData()
+function Database:GenerateInstallID()
+    local chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    local seed = (time() or 0) + math.floor(((type(GetTime) == "function" and GetTime()) or 0) * 1000)
+    local out = {}
+    for i = 1, 6 do
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        local idx = (math.floor(seed / 65536) % #chars) + 1
+        table.insert(out, chars:sub(idx, idx))
+    end
+    return "IV-" .. table.concat(out)
+end
+
+function Database:EnsureInstallID()
+    if not self.db or type(self.db.settings) ~= "table" then
+        return "IV-000000"
+    end
+    if not ns.IsReadableString(self.db.settings.installId) or self.db.settings.installId == "" then
+        self.db.settings.installId = self:GenerateInstallID()
+    end
+    return self.db.settings.installId
+end
+
+function Database:GetInstallID()
+    return self:EnsureInstallID()
+end
+
+function Database:RecordGoldFlow(source, deltaCopper)
+    if not self.db or not ns.IsReadableNumber(deltaCopper) or deltaCopper == 0 then
+        return false
+    end
+    local record = self:EnsureCurrentCharacter("money")
+    if not record then
+        return false
+    end
+    if type(record.goldFlow) ~= "table" then
+        record.goldFlow = {}
+    end
+    local today = ns.GetTodayDateKey()
+    if type(record.goldFlow[today]) ~= "table" then
+        record.goldFlow[today] = {}
+    end
+    local src = ns.IsReadableString(source) and source or "Other"
+    local bucket = record.goldFlow[today][src]
+    if type(bucket) ~= "table" then
+        bucket = { income = 0, expense = 0, count = 0 }
+        record.goldFlow[today][src] = bucket
+    end
+    if deltaCopper > 0 then
+        bucket.income = (bucket.income or 0) + deltaCopper
+    else
+        bucket.expense = (bucket.expense or 0) + math.abs(deltaCopper)
+    end
+    bucket.count = (bucket.count or 0) + 1
+    return true
+end
+
+-- Safe 30-day rolling retention: prunes only records older than RETENTION_DAYS
+-- while ALWAYS preserving at least the latest snapshot per character and latest daily item ledger.
+function Database:PruneOldHistory()
     if not self.db then
-        return { snapshots = 0, transactions = 0, itemDays = 0, catalog = 0 }
+        return { snapshots = 0, transactions = 0, itemDays = 0, goldFlowDays = 0, catalog = 0 }
     end
 
+    local now = time()
+    local cutoffTs = now - (RETENTION_DAYS * 86400)
+    local cutoffDate = date("%Y-%m-%d", cutoffTs)
+
     local prunedSnapshots = 0
+    local prunedGoldFlowDays = 0
+
     for _, record in pairs(self.db.characters or {}) do
         if type(record.snapshots) == "table" and #record.snapshots > 1 then
-            local latest = record.snapshots[#record.snapshots]
-            prunedSnapshots = prunedSnapshots + (#record.snapshots - 1)
-            record.snapshots = { latest }
+            local kept = {}
+            for i = 1, #record.snapshots do
+                local snap = record.snapshots[i]
+                local ts = tonumber(snap and snap.timestamp) or 0
+                if ts >= cutoffTs or i == #record.snapshots then
+                    table.insert(kept, snap)
+                else
+                    prunedSnapshots = prunedSnapshots + 1
+                end
+            end
+            record.snapshots = kept
+        end
+
+        if type(record.goldFlow) == "table" then
+            for dateKey in pairs(record.goldFlow) do
+                if type(dateKey) == "string" and dateKey < cutoffDate then
+                    record.goldFlow[dateKey] = nil
+                    prunedGoldFlowDays = prunedGoldFlowDays + 1
+                end
+            end
         end
     end
 
-    local prunedTx = type(self.db.transactions) == "table" and #self.db.transactions or 0
-    self.db.transactions = {}
+    local prunedTx = 0
+    if type(self.db.transactions) == "table" and #self.db.transactions > 0 then
+        local keptTx = {}
+        for _, tx in ipairs(self.db.transactions) do
+            local ts = tonumber(tx and tx.timestamp) or 0
+            if ts >= cutoffTs then
+                table.insert(keptTx, tx)
+            else
+                prunedTx = prunedTx + 1
+            end
+        end
+        self.db.transactions = keptTx
+    end
 
     local dates = self:GetSortedItemHistoryDates()
     local prunedItemDays = 0
     if #dates > 1 then
         local latestDate = dates[#dates]
         for i = 1, #dates - 1 do
-            self.db.itemHistory[dates[i]] = nil
-            prunedItemDays = prunedItemDays + 1
+            if dates[i] < cutoffDate then
+                self.db.itemHistory[dates[i]] = nil
+                prunedItemDays = prunedItemDays + 1
+            end
         end
-        -- Keep latestDate intact as tomorrow's baseline.
         self.db.itemHistory[latestDate] = self.db.itemHistory[latestDate] or {}
     end
 
-    -- Clean orphaned itemCatalog entries no longer referenced anywhere.
     local referenced = {}
     local function markContainer(container)
         if container and type(container.items) == "table" then
@@ -317,6 +411,8 @@ function Database:PruneHistoricalData()
         markContainer(record.inventory)
         markContainer(record.bank)
         markContainer(record.mail)
+        markContainer(record.auctions)
+        markContainer(record.transit)
     end
     for _, dayMap in pairs(self.db.itemHistory or {}) do
         if type(dayMap) == "table" then
@@ -334,17 +430,21 @@ function Database:PruneHistoricalData()
         end
     end
 
-    self.db.settings.lastPrunedAt = time()
+    self.db.settings.lastPrunedAt = now
 
     return {
         snapshots = prunedSnapshots,
         transactions = prunedTx,
         itemDays = prunedItemDays,
+        goldFlowDays = prunedGoldFlowDays,
         catalog = prunedCatalog,
     }
 end
 
--- Called when user clicks "Mark Exported". Every 2 exports, prunes historical logs automatically.
+function Database:PruneHistoricalData()
+    return self:PruneOldHistory()
+end
+
 function Database:RecordCompletedExport()
     if not self.db then
         return false, nil
@@ -353,17 +453,12 @@ function Database:RecordCompletedExport()
     local s = self.db.settings
     local now = time()
     s.totalExportCount = (tonumber(s.totalExportCount) or 0) + 1
-    s.exportsSincePrune = (tonumber(s.exportsSincePrune) or 0) + 1
     s.lastExportedAt = now
     s.lastExportedTimestamp = now
 
-    if s.exportsSincePrune >= AUTO_PRUNE_EVERY_EXPORTS then
-        local stats = self:PruneHistoricalData()
-        s.exportsSincePrune = 0
-        return true, stats
-    end
-
-    return false, nil
+    local stats = self:PruneOldHistory()
+    local didPrune = (stats.snapshots + stats.transactions + stats.itemDays + stats.goldFlowDays) > 0
+    return didPrune, stats
 end
 
 -- Completely clears all tracked character data, snapshots, trades, and item history
@@ -503,6 +598,8 @@ function Database:RecordDailyItemLedger()
         collectContainer(record.inventory)
         collectContainer(record.bank)
         collectContainer(record.mail)
+        collectContainer(record.auctions)
+        collectContainer(record.transit)
     end
 
     if itemCount == 0 and history[today] == nil then
@@ -693,10 +790,15 @@ function Database:UpdateCurrentGold(allowZero)
         or record.gold == nil
         or record.gold == 0
 
+    local prevGold = ns.IsReadableNumber(record.gold) and record.gold or nil
     if currentGold > 0 or canWriteZero then
         record.gold = currentGold
         record.goldUpdatedAt = time()
+        if prevGold ~= nil then
+            return currentGold - prevGold
+        end
     end
+    return 0
 end
 
 function Database:SaveInventoryScan(scanResult)
@@ -768,6 +870,121 @@ function Database:SaveMailScan(scanResult)
         unresolvedItems = scanResult.unresolvedItems,
     }
     record.lastMailScan = scanResult.scannedAt
+    record.transit = nil
+    return true
+end
+
+function Database:SaveAuctionScan(scanResult)
+    if not self.db or type(scanResult) ~= "table" then
+        return false
+    end
+
+    local record = self:EnsureCurrentCharacter("ah_scan")
+    if not record then
+        return false
+    end
+
+    local meta = scanResult.auctionMeta or {}
+    record.auctions = {
+        scannedAt = scanResult.scannedAt,
+        reason = scanResult.reason,
+        activeListings = meta.activeListings or 0,
+        soldSkipped = meta.soldSkipped or 0,
+        items = scanResult.items,
+        stats = scanResult.stats,
+        valuation = scanResult.valuation,
+        unresolvedItems = scanResult.unresolvedItems,
+    }
+    record.lastAuctionScan = scanResult.scannedAt
+    return true
+end
+
+function Database:FindTrackedCharacterByName(targetName, senderRealm)
+    if not self.db or type(self.db.characters) ~= "table" or not ns.IsReadableString(targetName) then
+        return nil
+    end
+    local raw = targetName:gsub("^%s+", ""):gsub("%s+$", "")
+    if raw == "" then
+        return nil
+    end
+    local namePart, realmPart = raw:match("^([^%-]+)%-(.+)$")
+    local wantName = (namePart or raw):lower()
+    local wantRealm = (realmPart or senderRealm or ""):lower():gsub("[%s%-']", "")
+
+    local fallbackMatch = nil
+    for _, record in pairs(self.db.characters) do
+        local rName = ns.IsReadableString(record.name) and record.name:lower() or ""
+        if rName == wantName then
+            local rRealm = (ns.IsReadableString(record.realm) and record.realm or ""):lower():gsub("[%s%-']", "")
+            if wantRealm == "" or rRealm == wantRealm then
+                return record
+            end
+            fallbackMatch = record
+        end
+    end
+    return fallbackMatch
+end
+
+function Database:RecordOutgoingTransit(pending)
+    if not self.db or type(pending) ~= "table" then
+        return false
+    end
+
+    local curKey, _, curRealm = self:GetCurrentCharacterKey()
+    local target = self:FindTrackedCharacterByName(pending.recipient, curRealm)
+    if not target or target.key == curKey then
+        return false
+    end
+
+    local sentGold = ns.IsReadableNumber(pending.gold) and pending.gold or 0
+    local sentItems = type(pending.items) == "table" and pending.items or {}
+    if sentGold <= 0 and #sentItems == 0 then
+        return false
+    end
+
+    local now = time()
+    local transit = target.transit
+    if type(transit) ~= "table" then
+        transit = {
+            scannedAt = now,
+            mailGold = 0,
+            items = {},
+        }
+        target.transit = transit
+    end
+    transit.scannedAt = now
+    transit.mailGold = (transit.mailGold or 0) + sentGold
+
+    local byID = {}
+    for _, existing in ipairs(transit.items) do
+        if ns.IsReadableNumber(existing.itemID) then
+            byID[existing.itemID] = existing
+        end
+    end
+
+    for _, it in ipairs(sentItems) do
+        if ns.IsReadableNumber(it.itemID) and ns.IsReadableNumber(it.quantity) and it.quantity > 0 then
+            local ex = byID[it.itemID]
+            if ex then
+                ex.quantity = (ex.quantity or 0) + it.quantity
+            else
+                local entry = {
+                    itemID = it.itemID,
+                    name = it.name or ("Item #" .. it.itemID),
+                    link = it.link,
+                    category = it.category or "other",
+                    quantity = it.quantity,
+                }
+                table.insert(transit.items, entry)
+                byID[it.itemID] = entry
+            end
+        end
+    end
+
+    if ns.Pricing and type(ns.Pricing.ValueItemList) == "function" then
+        transit.valuation = ns.Pricing:ValueItemList(transit.items)
+    end
+
     return true
 end
 
@@ -866,10 +1083,16 @@ function Database:GetCharacterWealth(record)
     local bankValObj = record and record.bank and record.bank.valuation or nil
     local mailObj = record and record.mail or nil
     local mailValObj = mailObj and mailObj.valuation or nil
+    local ahObj = record and record.auctions or nil
+    local ahValObj = ahObj and ahObj.valuation or nil
+    local trObj = record and record.transit or nil
+    local trValObj = trObj and trObj.valuation or nil
 
     local invByCat = (invValObj and invValObj.byCategoryValue) or {}
     local bankByCat = (bankValObj and bankValObj.byCategoryValue) or {}
     local mailByCat = (mailValObj and mailValObj.byCategoryValue) or {}
+    local ahByCat = (ahValObj and ahValObj.byCategoryValue) or {}
+    local trByCat = (trValObj and trValObj.byCategoryValue) or {}
 
     local inventoryValue = (invValObj and invValObj.totalValue) or 0
 
@@ -881,20 +1104,34 @@ function Database:GetCharacterWealth(record)
     local mailItemsValue = (hasMailData and mailValObj and mailValObj.totalValue) or 0
     local mailValue = mailGold + mailItemsValue
 
-    local equipment = (invByCat.equipment or 0) + (bankByCat.equipment or 0) + (mailByCat.equipment or 0)
-    local materials = (invByCat.materials or 0) + (bankByCat.materials or 0) + (mailByCat.materials or 0)
-    local consumables = (invByCat.consumables or 0) + (bankByCat.consumables or 0) + (mailByCat.consumables or 0)
-    local other = (invByCat.other or 0) + (bankByCat.other or 0) + (mailByCat.other or 0)
+    local hasAuctionData = (record ~= nil and record.lastAuctionScan ~= nil and ahValObj ~= nil)
+    local auctionsValue = hasAuctionData and (ahValObj.totalValue or 0) or 0
+
+    local transitGold = (trObj and trObj.mailGold) or 0
+    local transitItemsValue = (trValObj and trValObj.totalValue) or 0
+    local transitValue = transitGold + transitItemsValue
+    local hasTransitData = (transitValue > 0 or (trObj and type(trObj.items) == "table" and #trObj.items > 0))
+
+    local equipment = (invByCat.equipment or 0) + (bankByCat.equipment or 0) + (mailByCat.equipment or 0) + (ahByCat.equipment or 0) + (trByCat.equipment or 0)
+    local materials = (invByCat.materials or 0) + (bankByCat.materials or 0) + (mailByCat.materials or 0) + (ahByCat.materials or 0) + (trByCat.materials or 0)
+    local consumables = (invByCat.consumables or 0) + (bankByCat.consumables or 0) + (mailByCat.consumables or 0) + (ahByCat.consumables or 0) + (trByCat.consumables or 0)
+    local other = (invByCat.other or 0) + (bankByCat.other or 0) + (mailByCat.other or 0) + (ahByCat.other or 0) + (trByCat.other or 0)
 
     local missingPriceUnique = ((invValObj and invValObj.missingPriceUnique) or 0)
         + ((bankValObj and bankValObj.missingPriceUnique) or 0)
         + ((mailValObj and mailValObj.missingPriceUnique) or 0)
+        + ((ahValObj and ahValObj.missingPriceUnique) or 0)
+        + ((trValObj and trValObj.missingPriceUnique) or 0)
     local stalePriceUnique = ((invValObj and invValObj.stalePriceUnique) or 0)
         + ((bankValObj and bankValObj.stalePriceUnique) or 0)
         + ((mailValObj and mailValObj.stalePriceUnique) or 0)
+        + ((ahValObj and ahValObj.stalePriceUnique) or 0)
+        + ((trValObj and trValObj.stalePriceUnique) or 0)
     local pricedUnique = ((invValObj and invValObj.pricedUnique) or 0)
         + ((bankValObj and bankValObj.pricedUnique) or 0)
         + ((mailValObj and mailValObj.pricedUnique) or 0)
+        + ((ahValObj and ahValObj.pricedUnique) or 0)
+        + ((trValObj and trValObj.pricedUnique) or 0)
 
     return {
         gold = gold,
@@ -910,7 +1147,13 @@ function Database:GetCharacterWealth(record)
         mailValue = mailValue,
         hasMailData = hasMailData,
         mailIsPartial = (hasMailData and mailObj.isPartial == true),
-        totalWealth = gold + inventoryValue + bankValue + mailValue,
+        auctionsValue = auctionsValue,
+        hasAuctionData = hasAuctionData,
+        transitGold = transitGold,
+        transitItemsValue = transitItemsValue,
+        transitValue = transitValue,
+        hasTransitData = hasTransitData,
+        totalWealth = gold + inventoryValue + bankValue + mailValue + auctionsValue + transitValue,
         pricedUnique = pricedUnique,
         missingPriceUnique = missingPriceUnique,
         stalePriceUnique = stalePriceUnique,
@@ -944,8 +1187,12 @@ function Database:GetAccountSummary()
     local totalInventoryValue = 0
     local totalBankValue = 0
     local totalMailValue = 0
+    local totalAuctionsValue = 0
+    local totalTransitValue = 0
     local missingPriceUnique = 0
     local stalePriceUnique = 0
+    local unscannedBankCount = 0
+    local unscannedMailCount = 0
     local totalSnapshots = 0
     local count = 0
     local latestUpdate = 0
@@ -958,8 +1205,12 @@ function Database:GetAccountSummary()
             totalInventoryValue = totalInventoryValue + w.inventoryValue
             totalBankValue = totalBankValue + w.bankValue
             totalMailValue = totalMailValue + w.mailValue
+            totalAuctionsValue = totalAuctionsValue + (w.auctionsValue or 0)
+            totalTransitValue = totalTransitValue + (w.transitValue or 0)
             missingPriceUnique = missingPriceUnique + w.missingPriceUnique
             stalePriceUnique = stalePriceUnique + w.stalePriceUnique
+            if not w.hasBankData then unscannedBankCount = unscannedBankCount + 1 end
+            if not w.hasMailData then unscannedMailCount = unscannedMailCount + 1 end
 
             if type(record.snapshots) == "table" then
                 totalSnapshots = totalSnapshots + #record.snapshots
@@ -971,7 +1222,8 @@ function Database:GetAccountSummary()
                 record.goldUpdatedAt or 0,
                 record.lastInventoryScan or 0,
                 record.lastBankScan or 0,
-                record.lastMailScan or 0
+                record.lastMailScan or 0,
+                record.lastAuctionScan or 0
             )
             if candidate > latestUpdate then
                 latestUpdate = candidate
@@ -984,9 +1236,13 @@ function Database:GetAccountSummary()
         totalInventoryValue = totalInventoryValue,
         totalBankValue = totalBankValue,
         totalMailValue = totalMailValue,
-        totalWealth = totalGold + totalInventoryValue + totalBankValue + totalMailValue,
+        totalAuctionsValue = totalAuctionsValue,
+        totalTransitValue = totalTransitValue,
+        totalWealth = totalGold + totalInventoryValue + totalBankValue + totalMailValue + totalAuctionsValue + totalTransitValue,
         missingPriceUnique = missingPriceUnique,
         stalePriceUnique = stalePriceUnique,
+        unscannedBankCount = unscannedBankCount,
+        unscannedMailCount = unscannedMailCount,
         totalSnapshots = totalSnapshots,
         totalTransactions = #self:GetTransactions(),
         characterCount = count,
@@ -1029,12 +1285,12 @@ end
 function Database:GetExportSettings()
     local s = self.db and self.db.settings or DEFAULT_SETTINGS
     return {
-        unit = (s.exportUnit == "copper") and "copper" or "gold",
+        unit = "gold",
         decimalSep = (s.exportDecimalSep == ",") and "," or ".",
         lastExportedTimestamp = tonumber(s.lastExportedTimestamp) or 0,
         lastExportedAt = s.lastExportedAt,
-        exportsSincePrune = tonumber(s.exportsSincePrune) or 0,
-        pruneEveryExports = AUTO_PRUNE_EVERY_EXPORTS,
+        retentionDays = RETENTION_DAYS,
+        installId = self:EnsureInstallID(),
         totalExportCount = tonumber(s.totalExportCount) or 0,
         lastPrunedAt = s.lastPrunedAt,
     }

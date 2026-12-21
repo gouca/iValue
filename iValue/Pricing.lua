@@ -31,9 +31,65 @@ function Pricing:GetAPI()
     return nil
 end
 
-function Pricing:IsAvailable()
+function Pricing:HasAuctionator()
     local api = self:GetAPI()
     return api ~= nil and type(api.GetAuctionPriceByItemID) == "function"
+end
+
+function Pricing:HasTSM()
+    return type(TSM_API) == "table" and type(TSM_API.GetCustomPriceValue) == "function"
+end
+
+function Pricing:IsAvailable()
+    return self:HasAuctionator() or self:HasTSM()
+end
+
+function Pricing:LookupTSMPrice(itemID, itemLink)
+    if not self:HasTSM() then
+        return nil
+    end
+    local itemStr = nil
+    if ns.IsReadableString(itemLink) and type(TSM_API.ToItemString) == "function" then
+        local okStr, s = pcall(TSM_API.ToItemString, itemLink)
+        if okStr and ns.IsReadableString(s) then
+            itemStr = s
+        end
+    end
+    if not itemStr and ns.IsReadableNumber(itemID) then
+        itemStr = "i:" .. tostring(itemID)
+    end
+    if not itemStr then
+        return nil
+    end
+    local okMin, minBuy = pcall(TSM_API.GetCustomPriceValue, "DBMinBuyout", itemStr)
+    if okMin and ns.IsReadableNumber(minBuy) and minBuy > 0 then
+        return math.floor(minBuy + 0.5)
+    end
+    local okMkt, mktVal = pcall(TSM_API.GetCustomPriceValue, "DBMarket", itemStr)
+    if okMkt and ns.IsReadableNumber(mktVal) and mktVal > 0 then
+        return math.floor(mktVal + 0.5)
+    end
+    return nil
+end
+
+function Pricing:LookupVendorPrice(itemID, itemLink)
+    local ref = ns.IsReadableString(itemLink) and itemLink or itemID
+    if not ref then
+        return nil
+    end
+    local sellPrice = nil
+    if C_Item and type(C_Item.GetItemInfo) == "function" then
+        local ok, _, _, _, _, _, _, _, _, _, _, vPrice = pcall(C_Item.GetItemInfo, ref)
+        if ok and ns.IsReadableNumber(vPrice) and vPrice > 0 then
+            sellPrice = vPrice
+        end
+    elseif type(GetItemInfo) == "function" then
+        local ok, _, _, _, _, _, _, _, _, _, _, vPrice = pcall(GetItemInfo, ref)
+        if ok and ns.IsReadableNumber(vPrice) and vPrice > 0 then
+            sellPrice = vPrice
+        end
+    end
+    return sellPrice
 end
 
 function Pricing:EnsureRegistered()
@@ -84,14 +140,24 @@ end
 
 function Pricing:GetScanFreshness()
     local lastUpdateAt = ns.Database:GetLastAuctionatorUpdate()
-    if not self:IsAvailable() then
+    if not self:HasAuctionator() then
+        if self:HasTSM() then
+            return {
+                isStale24h = false,
+                reason = "tsm_active",
+                lastUpdateAt = lastUpdateAt,
+                minAgeDays = 0,
+                hoursOld = 0,
+                message = nil,
+            }
+        end
         return {
             isStale24h = true,
             reason = "unavailable",
             lastUpdateAt = lastUpdateAt,
             minAgeDays = nil,
             hoursOld = nil,
-            message = "WARNING: Auctionator not detected — item pricing is unavailable.",
+            message = "Tip: Install Auctionator (or TSM) and run an AH scan for market prices — using vendor values.",
         }
     end
 
@@ -223,64 +289,78 @@ end
 
 function Pricing:LookupItem(itemID, itemLink, staleThresholdDays)
     local api = self:GetAPI()
-    if not api then
+    local price, ageDays, isExact, source = nil, nil, nil, nil
+
+    -- 1. Primary: Auctionator
+    if api then
+        if ns.IsReadableString(itemLink) and type(api.GetAuctionPriceByItemLink) == "function" then
+            local okP, p = pcall(api.GetAuctionPriceByItemLink, CALLER_ID, itemLink)
+            if okP and ns.IsReadableNumber(p) and p > 0 then
+                price = p
+                source = "link"
+                if type(api.GetAuctionAgeByItemLink) == "function" then
+                    local okA, a = pcall(api.GetAuctionAgeByItemLink, CALLER_ID, itemLink)
+                    if okA and ns.IsReadableNumber(a) then
+                        ageDays = a
+                    end
+                end
+                if type(api.IsAuctionDataExactByItemLink) == "function" then
+                    local okE, e = pcall(api.IsAuctionDataExactByItemLink, CALLER_ID, itemLink)
+                    if okE and type(e) == "boolean" then
+                        isExact = e
+                    end
+                end
+            end
+        end
+
+        if not price and ns.IsReadableNumber(itemID) and type(api.GetAuctionPriceByItemID) == "function" then
+            local okP, p = pcall(api.GetAuctionPriceByItemID, CALLER_ID, itemID)
+            if okP and ns.IsReadableNumber(p) and p > 0 then
+                price = p
+                source = "itemID"
+            end
+        end
+
+        if price and ageDays == nil and ns.IsReadableNumber(itemID) and type(api.GetAuctionAgeByItemID) == "function" then
+            local okA, a = pcall(api.GetAuctionAgeByItemID, CALLER_ID, itemID)
+            if okA and ns.IsReadableNumber(a) then
+                ageDays = a
+            end
+        end
+        if price and isExact == nil and ns.IsReadableNumber(itemID) and type(api.IsAuctionDataExactByItemID) == "function" then
+            local okE, e = pcall(api.IsAuctionDataExactByItemID, CALLER_ID, itemID)
+            if okE and type(e) == "boolean" then
+                isExact = e
+            end
+        end
+
+        if price then
+            local threshold = staleThresholdDays or ns.Database:GetStalePriceDays()
+            local status = "valid"
+            if ns.IsReadableNumber(ageDays) and ageDays > threshold then
+                status = "stale"
+            end
+            return price, status, ageDays, isExact, source
+        end
+    end
+
+    -- 2. Fallback: TradeSkillMaster (automatic if installed)
+    local tsmPrice = self:LookupTSMPrice(itemID, itemLink)
+    if tsmPrice then
+        return tsmPrice, "valid", 0, true, "tsm"
+    end
+
+    -- 3. Floor Fallback: Vendor sell price
+    local vendorPrice = self:LookupVendorPrice(itemID, itemLink)
+    if vendorPrice then
+        return vendorPrice, "vendor", 0, true, "vendor"
+    end
+
+    if not api and not self:HasTSM() then
         return nil, "unavailable", nil, nil, nil
     end
 
-    local price, ageDays, isExact, source = nil, nil, nil, nil
-
-    if ns.IsReadableString(itemLink) and type(api.GetAuctionPriceByItemLink) == "function" then
-        local okP, p = pcall(api.GetAuctionPriceByItemLink, CALLER_ID, itemLink)
-        if okP and ns.IsReadableNumber(p) and p > 0 then
-            price = p
-            source = "link"
-            if type(api.GetAuctionAgeByItemLink) == "function" then
-                local okA, a = pcall(api.GetAuctionAgeByItemLink, CALLER_ID, itemLink)
-                if okA and ns.IsReadableNumber(a) then
-                    ageDays = a
-                end
-            end
-            if type(api.IsAuctionDataExactByItemLink) == "function" then
-                local okE, e = pcall(api.IsAuctionDataExactByItemLink, CALLER_ID, itemLink)
-                if okE and type(e) == "boolean" then
-                    isExact = e
-                end
-            end
-        end
-    end
-
-    if not price and ns.IsReadableNumber(itemID) and type(api.GetAuctionPriceByItemID) == "function" then
-        local okP, p = pcall(api.GetAuctionPriceByItemID, CALLER_ID, itemID)
-        if okP and ns.IsReadableNumber(p) and p > 0 then
-            price = p
-            source = "itemID"
-        end
-    end
-
-    if price and ageDays == nil and ns.IsReadableNumber(itemID) and type(api.GetAuctionAgeByItemID) == "function" then
-        local okA, a = pcall(api.GetAuctionAgeByItemID, CALLER_ID, itemID)
-        if okA and ns.IsReadableNumber(a) then
-            ageDays = a
-        end
-    end
-    if price and isExact == nil and ns.IsReadableNumber(itemID) and type(api.IsAuctionDataExactByItemID) == "function" then
-        local okE, e = pcall(api.IsAuctionDataExactByItemID, CALLER_ID, itemID)
-        if okE and type(e) == "boolean" then
-            isExact = e
-        end
-    end
-
-    if not price then
-        return nil, "missing", nil, nil, nil
-    end
-
-    local threshold = staleThresholdDays or ns.Database:GetStalePriceDays()
-    local status = "valid"
-    if ns.IsReadableNumber(ageDays) and ageDays > threshold then
-        status = "stale"
-    end
-
-    return price, status, ageDays, isExact, source
+    return nil, "missing", nil, nil, nil
 end
 
 -------------------------------------------------------------------------------
@@ -375,6 +455,16 @@ function Pricing:RevalueAllCharacters(reason)
         if record.mail and type(record.mail.items) == "table" then
             record.mail.valuation = self:ValueItemList(record.mail.items)
             record.mail.valuationReason = reason
+            touched = true
+        end
+        if record.auctions and type(record.auctions.items) == "table" then
+            record.auctions.valuation = self:ValueItemList(record.auctions.items)
+            record.auctions.valuationReason = reason
+            touched = true
+        end
+        if record.transit and type(record.transit.items) == "table" then
+            record.transit.valuation = self:ValueItemList(record.transit.items)
+            record.transit.valuationReason = reason
             touched = true
         end
         if touched then

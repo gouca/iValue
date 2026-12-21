@@ -652,10 +652,11 @@ end
 --   Pass 2: Placeholder "Auction House" match -> upgrades partner name in-place
 -------------------------------------------------------------------------------
 
-local function invoiceMatchesBase(seen, charKey, itemID, itemName, qty, pricePaid, expiryTs)
-    return seen.charKey == charKey
-        and seen.itemID == itemID
-        and seen.itemName == itemName
+local function invoiceMatchesBase(seen, invKind, charKey, itemID, itemName, qty, pricePaid, expiryTs)
+    local seenKind = seen.invKind or "buyer"
+    return seenKind == invKind
+        and seen.charKey == charKey
+        and ((seen.itemID and itemID and seen.itemID == itemID) or seen.itemName == itemName)
         and seen.qty == qty
         and seen.pricePaid == pricePaid
         and math.abs((seen.expiryTs or 0) - expiryTs) <= INVOICE_EXPIRY_TOLERANCE_SECONDS
@@ -709,12 +710,17 @@ function Transactions:ScanInboxForPurchases()
     local newlyLogged = 0
 
     for mailIndex = 1, numItems do
-        local okInv, invType, invItemName, sellerName, bid, buyout, _, _, _, _, _, invCount = pcall(GetInboxInvoiceInfo, mailIndex)
-        if okInv and invType == "buyer" then
-            local okHdr, _, _, _, _, _, _, daysLeft, itemCount, _, _, _, _, _, _, headerLink = pcall(GetInboxHeaderInfo, mailIndex)
+        local okInv, invType, invItemName, counterpartyName, bid, buyout, deposit, consignment, _, _, _, invCount =
+            pcall(GetInboxInvoiceInfo, mailIndex)
+        if okInv and (invType == "buyer" or invType == "seller") then
+            local okHdr, _, _, _, _, money, _, daysLeft, itemCount, _, _, _, _, _, _, headerLink =
+                pcall(GetInboxHeaderInfo, mailIndex)
             if okHdr then
-                local pricePaid = (ns.IsReadableNumber(bid) and bid > 0) and bid
+                local grossPrice = (ns.IsReadableNumber(bid) and bid > 0) and bid
                     or ((ns.IsReadableNumber(buyout) and buyout > 0) and buyout or 0)
+                local depositVal = ns.IsReadableNumber(deposit) and deposit or 0
+                local ahCutVal = ns.IsReadableNumber(consignment) and consignment or 0
+                local mailMoney = ns.IsReadableNumber(money) and money or 0
 
                 local itemID, itemLink, itemName, attachQty = nil, nil, nil, 0
                 if ns.IsReadableNumber(itemCount) and itemCount > 0 and type(GetInboxItem) == "function" then
@@ -746,34 +752,37 @@ function Transactions:ScanInboxForPurchases()
 
                 local qty = (ns.IsReadableNumber(invCount) and invCount > 0) and invCount
                     or (attachQty > 0 and attachQty or 1)
-                local seller = ns.IsReadableString(sellerName) and sellerName or "Auction House"
+                local partner = ns.IsReadableString(counterpartyName) and counterpartyName or "Auction House"
 
                 local dLeft = ns.IsReadableNumber(daysLeft) and daysLeft or 30.0
                 local expiryTs = math.floor(now + (dLeft * 86400))
-                local purchaseTs = math.floor(now - math.max(0, (30.0 - dLeft) * 86400))
+                local txTs = math.floor(now - math.max(0, (30.0 - dLeft) * 86400))
 
-                -- Pass 1: exact seller match
+                local dedupeAmount = grossPrice
+                if invType == "seller" and dedupeAmount <= 0 then
+                    dedupeAmount = mailMoney
+                end
+
                 local matchedIdx = nil
                 for idx, seen in ipairs(seenList) do
                     if not matchedSeenIndices[idx]
-                        and seen.seller == seller
-                        and invoiceMatchesBase(seen, charKey, itemID, itemName, qty, pricePaid, expiryTs)
+                        and seen.seller == partner
+                        and invoiceMatchesBase(seen, invType, charKey, itemID, itemName, qty, dedupeAmount, expiryTs)
                     then
                         matchedIdx = idx
                         break
                     end
                 end
 
-                -- Pass 2: match against an unresolved "Auction House" placeholder and enrich in-place
                 if not matchedIdx then
                     for idx, seen in ipairs(seenList) do
                         if not matchedSeenIndices[idx]
-                            and (seen.seller == "Auction House" or seller == "Auction House")
-                            and invoiceMatchesBase(seen, charKey, itemID, itemName, qty, pricePaid, expiryTs)
+                            and (seen.seller == "Auction House" or partner == "Auction House")
+                            and invoiceMatchesBase(seen, invType, charKey, itemID, itemName, qty, dedupeAmount, expiryTs)
                         then
                             matchedIdx = idx
-                            if seen.seller == "Auction House" and seller ~= "Auction House" then
-                                upgradePlaceholderPartner(seen, seller)
+                            if seen.seller == "Auction House" and partner ~= "Auction House" then
+                                upgradePlaceholderPartner(seen, partner)
                             end
                             break
                         end
@@ -782,36 +791,64 @@ function Transactions:ScanInboxForPurchases()
 
                 if matchedIdx then
                     matchedSeenIndices[matchedIdx] = true
-                elseif pricePaid > 0 and not ns.IsConjuredItem({ itemID = itemID, link = itemLink, name = itemName }) then
-                    local unitPaid = math.floor((pricePaid / math.max(1, qty)) + 0.5)
-                    local tx = ns.Database:AddTransaction({
-                        timestamp = purchaseTs,
-                        txType = "AH_BUY",
-                        realm = realm or "Forever",
-                        character = charName or "?",
-                        partner = seller,
-                        goldGiven = pricePaid,
-                        goldReceived = 0,
-                        itemsGiven = {},
-                        itemsReceived = {
-                            {
-                                itemID = itemID,
-                                name = itemName,
-                                quantity = qty,
-                                unitPrice = unitPaid,
-                                totalPaid = pricePaid,
+                elseif dedupeAmount > 0 and not ns.IsConjuredItem({ itemID = itemID, link = itemLink, name = itemName }) then
+                    local txObj
+                    if invType == "buyer" then
+                        local unitPaid = math.floor((grossPrice / math.max(1, qty)) + 0.5)
+                        txObj = ns.Database:AddTransaction({
+                            timestamp = txTs,
+                            txType = "AH_BUY",
+                            realm = realm or "Forever",
+                            character = charName or "?",
+                            partner = partner,
+                            goldGiven = grossPrice,
+                            goldReceived = 0,
+                            itemsGiven = {},
+                            itemsReceived = {
+                                {
+                                    itemID = itemID,
+                                    name = itemName,
+                                    quantity = qty,
+                                    unitPrice = unitPaid,
+                                    totalPaid = grossPrice,
+                                },
                             },
-                        },
-                    })
+                        })
+                    else
+                        local netReceived = (mailMoney > 0) and mailMoney
+                            or math.max(0, grossPrice + depositVal - ahCutVal)
+                        local unitSold = math.floor((grossPrice / math.max(1, qty)) + 0.5)
+                        txObj = ns.Database:AddTransaction({
+                            timestamp = txTs,
+                            txType = "AH_SALE",
+                            realm = realm or "Forever",
+                            character = charName or "?",
+                            partner = partner,
+                            goldGiven = 0,
+                            goldReceived = netReceived,
+                            ahCut = ahCutVal,
+                            itemsGiven = {
+                                {
+                                    itemID = itemID,
+                                    name = itemName,
+                                    quantity = qty,
+                                    unitPrice = unitSold,
+                                    totalPaid = grossPrice,
+                                },
+                            },
+                            itemsReceived = {},
+                        })
+                    end
 
                     ns.Database:AddSeenInvoice({
-                        txID = tx and tx.id or nil,
+                        txID = txObj and txObj.id or nil,
+                        invKind = invType,
                         charKey = charKey,
-                        seller = seller,
+                        seller = partner,
                         itemID = itemID,
                         itemName = itemName,
                         qty = qty,
-                        pricePaid = pricePaid,
+                        pricePaid = dedupeAmount,
                         expiryTs = expiryTs,
                         loggedAt = now,
                     })
@@ -823,6 +860,10 @@ function Transactions:ScanInboxForPurchases()
     end
 
     return newlyLogged
+end
+
+function Transactions:ScanInboxForAuctions()
+    return self:ScanInboxForPurchases()
 end
 
 -------------------------------------------------------------------------------
@@ -845,18 +886,20 @@ function Transactions:BuildTransactionReport()
     local lines = {}
     table.insert(lines, "=== iValue Trade & AH Purchase Log (Account-Wide) ===")
 
-    local tradeCount, ahCount = 0, 0
+    local tradeCount, ahBuyCount, ahSaleCount = 0, 0, 0
     for _, tx in ipairs(list) do
         if tx.txType == "AH_BUY" then
-            ahCount = ahCount + 1
+            ahBuyCount = ahBuyCount + 1
+        elseif tx.txType == "AH_SALE" then
+            ahSaleCount = ahSaleCount + 1
         else
             tradeCount = tradeCount + 1
         end
     end
 
     table.insert(lines, string.format(
-        "Total Recorded: %d (%d direct trade(s), %d AH purchase(s)) | Conjured items excluded",
-        #list, tradeCount, ahCount
+        "Total Recorded: %d (%d trade(s), %d AH buy(s), %d AH sale(s)) | Conjured items excluded",
+        #list, tradeCount, ahBuyCount, ahSaleCount
     ))
 
     if #list == 0 then
@@ -870,9 +913,24 @@ function Transactions:BuildTransactionReport()
     for i = #list, 1, -1 do
         local tx = list[i]
         local ts = ns.FormatTimestamp(tx.timestamp)
-        local kind = (tx.txType == "AH_BUY") and "AH_BUY" or "TRADE "
+        local kind = (tx.txType == "AH_BUY") and "AH_BUY " or ((tx.txType == "AH_SALE") and "AH_SALE" or "TRADE  ")
 
-        if tx.txType == "AH_BUY" then
+        if tx.txType == "AH_SALE" then
+            local it = tx.itemsGiven and tx.itemsGiven[1]
+            local qty = it and it.quantity or 1
+            local name = it and it.name or "?"
+            table.insert(lines, string.format(
+                "#%-4d %s [%s] %s -> %s | Sold %dx %s (Net +%s)",
+                tx.id or i,
+                ts,
+                kind,
+                tx.character or "?",
+                tx.partner or "Auction House",
+                qty,
+                name,
+                ns.FormatGoldPlain(tx.goldReceived or 0)
+            ))
+        elseif tx.txType == "AH_BUY" then
             local it = tx.itemsReceived and tx.itemsReceived[1]
             local qty = it and it.quantity or 1
             local name = it and it.name or "?"

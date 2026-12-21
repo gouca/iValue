@@ -19,7 +19,7 @@ local CHAR_COLUMNS = {
     { key = "gold",      label = "Gold",      weight = 0.14, justify = "RIGHT" },
     { key = "inventory", label = "Inventory", weight = 0.14, justify = "RIGHT" },
     { key = "bank",      label = "Bank",      weight = 0.14, justify = "RIGHT" },
-    { key = "mail",      label = "Mail",      weight = 0.14, justify = "RIGHT" },
+    { key = "mail",      label = "Mail/AH",   weight = 0.14, justify = "RIGHT" },
     { key = "total",     label = "Total",     weight = 0.16, justify = "RIGHT" },
 }
 
@@ -599,8 +599,25 @@ function UI:UpdateFreshnessBanner()
     local freshness = ns.Pricing:GetScanFreshness()
     self.searchBar:ClearAllPoints()
 
+    local bannerMsg = nil
     if freshness.isStale24h and freshness.message then
-        self.warningBanner.text:SetText(freshness.message)
+        bannerMsg = freshness.message
+    else
+        local summary = ns.Database:GetAccountSummary()
+        local missingParts = {}
+        if (summary.unscannedBankCount or 0) > 0 then
+            table.insert(missingParts, summary.unscannedBankCount .. " bank")
+        end
+        if (summary.unscannedMailCount or 0) > 0 then
+            table.insert(missingParts, summary.unscannedMailCount .. " mail")
+        end
+        if #missingParts > 0 then
+            bannerMsg = "Tip: Open " .. table.concat(missingParts, " & ") .. " on alts so everything gets scanned."
+        end
+    end
+
+    if bannerMsg then
+        self.warningBanner.text:SetText(bannerMsg)
         self.warningBanner:Show()
         self.searchBar:SetPoint("TOPLEFT", self.warningBanner, "BOTTOMLEFT", 0, -6)
         self.searchBar:SetPoint("TOPRIGHT", self.warningBanner, "BOTTOMRIGHT", 0, -6)
@@ -683,6 +700,12 @@ local function showCharacterTooltip(row)
         GameTooltip:AddDoubleLine("Mailbox (Last Known):", "|cff888888Not scanned|r", 0.85, 0.85, 0.85, 1, 1, 1)
     end
 
+    if w.hasAuctionData then
+        GameTooltip:AddDoubleLine("Active Auctions:", ns.FormatGold(w.auctionsValue), 0.85, 0.85, 0.85, 0.50, 0.92, 0.56)
+    end
+    if w.hasTransitData then
+        GameTooltip:AddDoubleLine("In-Transit Mail:", ns.FormatGold(w.transitValue), 0.85, 0.85, 0.85, 0.48, 0.78, 1.0)
+    end
     GameTooltip:AddDoubleLine("Total Est. Wealth:", ns.FormatGold(w.totalWealth), 0.45, 0.82, 1.0, 1, 1, 1)
 
     GameTooltip:AddLine(" ")
@@ -899,7 +922,7 @@ function UI:RenderCharacterTable()
     self.totalRow.cells[2]:SetText(ns.FormatGoldCompact(summary.totalGold, false))
     self.totalRow.cells[3]:SetText(ns.FormatGoldCompact(summary.totalInventoryValue, false))
     self.totalRow.cells[4]:SetText(ns.FormatGoldCompact(summary.totalBankValue, false))
-    self.totalRow.cells[5]:SetText(ns.FormatGoldCompact(summary.totalMailValue, false))
+    self.totalRow.cells[5]:SetText(ns.FormatGoldCompact((summary.totalMailValue or 0) + (summary.totalAuctionsValue or 0) + (summary.totalTransitValue or 0), false))
     self.totalRow.cells[6]:SetText(ns.FormatGoldCompact(summary.totalWealth, false))
 
     local characters = ns.Database:GetSortedCharacters()
@@ -922,8 +945,9 @@ function UI:RenderCharacterTable()
             and ns.FormatGoldCompact(w.bankValue, false)
             or "|cff777777--|r"
         local mailText = "|cff777777--|r"
-        if w.hasMailData then
-            mailText = ns.FormatGoldCompact(w.mailValue, false)
+        local combinedMailAh = (w.mailValue or 0) + (w.auctionsValue or 0) + (w.transitValue or 0)
+        if w.hasMailData or w.hasAuctionData or w.hasTransitData then
+            mailText = ns.FormatGoldCompact(combinedMailAh, false)
             if w.mailIsPartial then
                 mailText = mailText .. "|cffffaa44+|r"
             end
@@ -1002,6 +1026,10 @@ function UI:RenderSearchResults(query)
             locColored = "|cff88bbffBank|r"
         elseif m.location == "Mail" then
             locColored = "|cffd8aaffMail|r"
+        elseif m.location == "AH" then
+            locColored = "|cff7ee787AH|r"
+        elseif m.location == "Transit" then
+            locColored = "|cff79c0ffTransit|r"
         else
             locColored = "|cff99ddaaInv|r"
         end
@@ -1184,25 +1212,18 @@ function UI:EnsureExportDialog()
 
     local title = createText(dialog, 13, 0.45, 0.82, 1.0, "LEFT")
     title:SetPoint("TOPLEFT", dialog, "TOPLEFT", 12, -10)
-    title:SetText("iValue Full Account Export (Google Sheets TSV)")
+    title:SetText("iValue Full Account Export (for iValue Auron)")
 
     local statusText = createText(dialog, 10, 0.78, 0.84, 0.92, "LEFT")
     statusText:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -4)
     dialog.statusText = statusText
 
-    local unitBtn = createFlatButton(dialog, "Units: Gold", 86, 22, function()
-        local cur = ns.Database:GetExportSettings().unit
-        ns.Database:SetExportUnit(cur == "gold" and "copper" or "gold")
-        self:RefreshExportDialog()
-    end)
-    unitBtn:SetPoint("TOPRIGHT", dialog, "TOPRIGHT", -12, -12)
-
-    local decBtn = createFlatButton(dialog, "Dec: .", 50, 22, function()
+    local decBtn = createFlatButton(dialog, "Dec: .", 54, 22, function()
         local cur = ns.Database:GetExportSettings().decimalSep
         ns.Database:SetExportDecimalSeparator(cur == "." and "," or ".")
         self:RefreshExportDialog()
     end)
-    decBtn:SetPoint("RIGHT", unitBtn, "LEFT", -6, 0)
+    decBtn:SetPoint("TOPRIGHT", dialog, "TOPRIGHT", -12, -12)
 
     local scroll = CreateFrame("ScrollFrame", nil, dialog)
     scroll:SetPoint("TOPLEFT", dialog, "TOPLEFT", 12, -48)
@@ -1245,25 +1266,15 @@ function UI:EnsureExportDialog()
     end)
     selectAllBtn:SetPoint("BOTTOMLEFT", dialog, "BOTTOMLEFT", 12, 10)
 
-    local markBtn = createFlatButton(dialog, "Mark Exported", 104, 24, function()
-        local ok, msg = ns.Export:MarkExported(dialog.lastResult)
-        ns.Print(msg)
-        if ok then
-            self:RefreshExportDialog()
-        end
-    end)
-    markBtn:SetPoint("LEFT", selectAllBtn, "RIGHT", 8, 0)
-
-    local hintBottom = createText(dialog, 10, 0.65, 0.70, 0.78, "LEFT")
-    hintBottom:SetPoint("LEFT", markBtn, "RIGHT", 12, 0)
-    hintBottom:SetText("Ctrl+C -> Paste into Sheets -> Mark Exported (auto-prunes logs every 2 exports)")
+    local hintBottom = createText(dialog, 10, 0.68, 0.74, 0.82, "LEFT")
+    hintBottom:SetPoint("LEFT", selectAllBtn, "RIGHT", 12, 0)
+    hintBottom:SetText("Press Ctrl+C to copy, then paste into iValue Auron -> Import. Keeps rolling 30-day history safely.")
 
     local closeBtn = createFlatButton(dialog, "Close", 74, 24, function()
         dialog:Hide()
     end)
     closeBtn:SetPoint("BOTTOMRIGHT", dialog, "BOTTOMRIGHT", -12, 10)
 
-    dialog.unitBtn = unitBtn
     dialog.decBtn = decBtn
     dialog.scroll = scroll
     dialog.editBox = editBox
@@ -1277,20 +1288,19 @@ function UI:RefreshExportDialog()
     local res = ns.Export:GenerateUnifiedTSV()
     dialog.lastResult = res
 
-    dialog.unitBtn.labelText:SetText(res.unit == "gold" and "Units: Gold" or "Units: Copper")
     dialog.decBtn.labelText:SetText("Dec: " .. res.decimalSep)
 
     local c = res.counts or {}
     dialog.statusText:SetText(string.format(
-        "%d rows (%d chars, %d items, %d snaps, %d daily, %d tx)  |  Auto-cleanup: %d/%d exports",
+        "%d rows (%d chars, %d items, %d snaps, %d daily, %d tx, %d flow)  |  ID: %s  |  30d rolling",
         res.rowCount or 0,
         c.summary or 0,
         c.items or 0,
         c.history or 0,
         c.itemDaily or 0,
         c.txCount or 0,
-        res.exportsSincePrune or 0,
-        res.pruneEveryExports or 2
+        c.goldFlow or 0,
+        res.installId or "?"
     ))
 
     dialog.editBox:SetText(res.text or "")

@@ -3,7 +3,7 @@ local _, ns = ...
 local Export = {}
 ns.Export = Export
 
--- Single unified 15-column TSV schema for one-click Google Sheets pasting.
+-- Clean 19-column unified TSV schema for iValue Auron (Gold-only, zero regex notes).
 Export.UNIFIED_HEADERS = {
     "Timestamp",
     "RecordType",
@@ -18,7 +18,11 @@ Export.UNIFIED_HEADERS = {
     "Inventory",
     "Bank",
     "Mail",
+    "Auctions",
+    "Transit",
     "Total Value",
+    "Missing",
+    "Stale",
     "Notes",
 }
 
@@ -39,16 +43,9 @@ local function sanitizeText(value)
     return clean
 end
 
-local function formatCurrency(copper, unit, decimalSep)
+local function formatCurrency(copper, decimalSep)
     if not ns.IsReadableNumber(copper) then
         return ""
-    end
-
-    if unit == "copper" then
-        if copper < 0 then
-            return "-" .. tostring(math.floor(math.abs(copper) + 0.5))
-        end
-        return tostring(math.floor(copper + 0.5))
     end
 
     local str = string.format("%.4f", copper / 10000)
@@ -87,11 +84,12 @@ end
 -------------------------------------------------------------------------------
 
 function Export:GenerateUnifiedTSV()
+    ns.Database:PruneOldHistory()
     ns.Database:RecordDailyItemLedger()
 
     local settings = ns.Database:GetExportSettings()
-    local unit = settings.unit
     local decimalSep = settings.decimalSep
+    local installId = settings.installId
     local now = time()
 
     local lines = { table.concat(self.UNIFIED_HEADERS, "\t") }
@@ -102,9 +100,10 @@ function Export:GenerateUnifiedTSV()
         itemDaily = 0,
         txRows = 0,
         txCount = 0,
+        goldFlow = 0,
     }
 
-    local function pushRow(ts, recType, charName, loc, cat, itemID, label, qty, unitPrice, gold, inv, bank, mail, totalVal, notes)
+    local function pushRow(ts, recType, charName, loc, cat, itemID, label, qty, unitPrice, gold, inv, bank, mail, auctions, transit, totalVal, missingCnt, staleCnt, notes)
         table.insert(lines, table.concat({
             sanitizeText(ts),
             recType,
@@ -114,32 +113,39 @@ function Export:GenerateUnifiedTSV()
             formatInteger(itemID),
             sanitizeText(label),
             formatInteger(qty),
-            formatCurrency(unitPrice, unit, decimalSep),
-            formatCurrency(gold, unit, decimalSep),
-            formatCurrency(inv, unit, decimalSep),
-            formatCurrency(bank, unit, decimalSep),
-            formatCurrency(mail, unit, decimalSep),
-            formatCurrency(totalVal, unit, decimalSep),
+            formatCurrency(unitPrice, decimalSep),
+            formatCurrency(gold, decimalSep),
+            formatCurrency(inv, decimalSep),
+            formatCurrency(bank, decimalSep),
+            formatCurrency(mail, decimalSep),
+            formatCurrency(auctions, decimalSep),
+            formatCurrency(transit, decimalSep),
+            formatCurrency(totalVal, decimalSep),
+            formatInteger(missingCnt),
+            formatInteger(staleCnt),
             sanitizeText(notes),
         }, "\t"))
     end
 
+    -- 0. META row (explicit addon version, gold unit, decimal separator, and persistent installId)
+    pushRow(
+        ns.FormatTimestampISO(now),
+        "META",
+        "Account",
+        "gold",
+        decimalSep,
+        nil,
+        installId,
+        nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+        "v" .. tostring(ns.VERSION)
+    )
+
     local chars = ns.Database:GetSortedCharacters()
 
-    -- 1. SUMMARY rows (matches addon main screen per character)
+    -- 1. SUMMARY rows (dedicated real columns for Auctions, Transit, Missing & Stale)
     for _, char in ipairs(chars) do
         local w = ns.Database:GetCharacterWealth(char)
-        local noteParts = {}
-        if w.missingPriceUnique > 0 then
-            table.insert(noteParts, "Missing:" .. w.missingPriceUnique)
-        end
-        if w.stalePriceUnique > 0 then
-            table.insert(noteParts, "Stale:" .. w.stalePriceUnique)
-        end
-        if w.mailIsPartial then
-            table.insert(noteParts, "MailCap50+")
-        end
-        local noteStr = (#noteParts > 0) and table.concat(noteParts, " ") or "OK"
+        local noteStr = w.mailIsPartial and "MailCap50+" or "OK"
 
         pushRow(
             ns.FormatTimestampISO(now),
@@ -155,35 +161,43 @@ function Export:GenerateUnifiedTSV()
             w.inventoryValue,
             w.hasBankData and w.bankValue or nil,
             w.hasMailData and w.mailValue or nil,
+            w.hasAuctionData and w.auctionsValue or nil,
+            (w.hasTransitData and (w.transitValue or 0) > 0) and w.transitValue or 0,
             w.totalWealth,
+            w.missingPriceUnique or 0,
+            w.stalePriceUnique or 0,
             noteStr
         )
         counts.summary = counts.summary + 1
     end
 
-    -- 2. ITEM rows (detailed quantity & Auctionator pricing across Inv, Bank & Mail)
+    -- 2. ITEM rows (Inv, Bank, Mail, AH & Transit)
     local function appendContainerItems(char, container, locLabel)
         if not container then
             return
         end
         local tsISO = ns.FormatTimestampISO(container.scannedAt or now)
 
-        if locLabel == "Mail" and ns.IsReadableNumber(container.mailGold) and container.mailGold > 0 then
+        if (locLabel == "Mail" or locLabel == "Transit") and ns.IsReadableNumber(container.mailGold) and container.mailGold > 0 then
             pushRow(
                 tsISO,
                 "MAIL_GOLD",
                 char.name or "?",
-                "Mail",
+                locLabel,
                 "Gold",
                 nil,
-                "Attached Mailbox Gold",
+                (locLabel == "Transit") and "In-Transit Mail Gold" or "Attached Mailbox Gold",
                 1,
                 container.mailGold,
                 container.mailGold,
                 nil,
                 nil,
+                (locLabel == "Mail") and container.mailGold or nil,
+                nil,
+                (locLabel == "Transit") and container.mailGold or nil,
                 container.mailGold,
-                container.mailGold,
+                nil,
+                nil,
                 container.isPartial and "Partial inbox (50+)" or ""
             )
             counts.items = counts.items + 1
@@ -199,6 +213,10 @@ function Export:GenerateUnifiedTSV()
             local noteStr
             if status == "missing" or status == "unavailable" then
                 noteStr = string.upper(status)
+            elseif status == "vendor" then
+                noteStr = "vendor"
+            elseif item.priceSource == "tsm" then
+                noteStr = "valid (tsm)"
             else
                 local agePart = ns.IsReadableNumber(item.priceAgeDays) and (item.priceAgeDays .. "d") or "?d"
                 noteStr = status .. " (" .. agePart .. ")"
@@ -214,11 +232,9 @@ function Export:GenerateUnifiedTSV()
                 item.name or "?",
                 qty,
                 item.unitPrice,
-                nil,
-                nil,
-                nil,
-                nil,
+                nil, nil, nil, nil, nil, nil,
                 item.totalValue,
+                nil, nil,
                 noteStr
             )
             counts.items = counts.items + 1
@@ -229,9 +245,11 @@ function Export:GenerateUnifiedTSV()
         appendContainerItems(char, char.inventory, "Inv")
         appendContainerItems(char, char.bank, "Bank")
         appendContainerItems(char, char.mail, "Mail")
+        appendContainerItems(char, char.auctions, "AH")
+        appendContainerItems(char, char.transit, "Transit")
     end
 
-    -- 3. HISTORY rows (chronological wealth snapshots across all characters)
+    -- 3. HISTORY rows (chronological wealth snapshots)
     local histRows = {}
     for _, char in ipairs(chars) do
         if type(char.snapshots) == "table" then
@@ -267,13 +285,17 @@ function Export:GenerateUnifiedTSV()
             s.inventoryValue or 0,
             s.hasBankData and (s.bankValue or 0) or nil,
             s.hasMailData and (s.mailValue or 0) or nil,
+            s.hasAuctionData and (s.auctionsValue or 0) or nil,
+            (s.hasTransitData and (s.transitValue or 0) > 0) and s.transitValue or 0,
             s.totalWealth or 0,
-            string.format("Missing:%d Stale:%d", s.missingPriceUnique or 0, s.stalePriceUnique or 0)
+            s.missingPriceUnique or 0,
+            s.stalePriceUnique or 0,
+            ""
         )
         counts.history = counts.history + 1
     end
 
-    -- 4. ITEM_DAILY rows (daily per-item account ledger with day-over-day price deltas)
+    -- 4. ITEM_DAILY rows (daily per-item account ledger)
     local dates = ns.Database:GetSortedItemHistoryDates()
     local catalog = ns.Database:GetItemCatalog()
     local itemHistory = ns.Database:GetItemHistory()
@@ -334,11 +356,9 @@ function Export:GenerateUnifiedTSV()
                     it.name,
                     it.qty,
                     it.unitPrice,
-                    nil,
-                    nil,
-                    nil,
-                    nil,
+                    nil, nil, nil, nil, nil, nil,
                     it.totalValue,
+                    nil, nil,
                     it.notes
                 )
                 counts.itemDaily = counts.itemDaily + 1
@@ -346,7 +366,7 @@ function Export:GenerateUnifiedTSV()
         end
     end
 
-    -- 5. TRADE & AH_BUY rows (direct player trades and auction house purchases)
+    -- 5. TRADE, AH_BUY & AH_SALE rows
     local txs = {}
     for _, tx in ipairs(ns.Database:GetTransactions()) do
         table.insert(txs, tx)
@@ -361,24 +381,30 @@ function Export:GenerateUnifiedTSV()
     for _, tx in ipairs(txs) do
         counts.txCount = counts.txCount + 1
         local tsISO = ns.FormatTimestampISO(tx.timestamp)
-        local recType = (tx.txType == "AH_BUY") and "AH_BUY" or "TRADE"
+        local recType = (tx.txType == "AH_BUY") and "AH_BUY" or ((tx.txType == "AH_SALE") and "AH_SALE" or "TRADE")
         local charName = tx.character or "?"
         local partner = tx.partner or "Unknown"
         local netGold = (tx.goldReceived or 0) - (tx.goldGiven or 0)
         local baseNote = string.format("Tx#%d | Partner: %s", tx.id or 0, partner)
+        if recType == "AH_SALE" and ns.IsReadableNumber(tx.ahCut) and tx.ahCut > 0 then
+            baseNote = baseNote .. " | AH Cut: " .. ns.FormatGoldPlain(tx.ahCut)
+        end
 
         local txItems = {}
         if type(tx.itemsGiven) == "table" then
             for _, it in ipairs(tx.itemsGiven) do
                 local qty = ns.IsReadableNumber(it.quantity) and it.quantity or 1
                 local unitP = ns.IsReadableNumber(it.unitPrice) and it.unitPrice or nil
+                local totalV = (recType == "AH_SALE")
+                    and (ns.IsReadableNumber(it.totalPaid) and it.totalPaid or tx.goldReceived)
+                    or (unitP and (unitP * qty) or nil)
                 table.insert(txItems, {
-                    dir = "GIVEN",
+                    dir = (recType == "AH_SALE") and "SOLD" or "GIVEN",
                     itemID = it.itemID,
                     name = it.name or "?",
                     qty = qty,
                     unitPrice = unitP,
-                    totalVal = unitP and (unitP * qty) or nil,
+                    totalVal = totalV,
                 })
             end
         end
@@ -413,10 +439,9 @@ function Export:GenerateUnifiedTSV()
                 nil,
                 nil,
                 netGold,
-                nil,
-                nil,
-                nil,
+                nil, nil, nil, nil, nil,
                 netGold,
+                nil, nil,
                 note
             )
             counts.txRows = counts.txRows + 1
@@ -433,10 +458,9 @@ function Export:GenerateUnifiedTSV()
                     it.qty,
                     it.unitPrice,
                     (idx == 1) and netGold or nil,
-                    nil,
-                    nil,
-                    nil,
+                    nil, nil, nil, nil, nil,
                     it.totalVal,
+                    nil, nil,
                     baseNote
                 )
                 counts.txRows = counts.txRows + 1
@@ -444,15 +468,82 @@ function Export:GenerateUnifiedTSV()
         end
     end
 
+    -- 6. GOLD_FLOW rows (daily income & spending by source per character)
+    for _, char in ipairs(chars) do
+        if type(char.goldFlow) == "table" then
+            local gfDates = {}
+            for dk in pairs(char.goldFlow) do
+                table.insert(gfDates, dk)
+            end
+            table.sort(gfDates)
+
+            for _, dk in ipairs(gfDates) do
+                local srcMap = char.goldFlow[dk]
+                if type(srcMap) == "table" then
+                    local srcs = {}
+                    for sName in pairs(srcMap) do
+                        table.insert(srcs, sName)
+                    end
+                    table.sort(srcs)
+
+                    for _, sName in ipairs(srcs) do
+                        local b = srcMap[sName]
+                        if type(b) == "table" then
+                            local cnt = ns.IsReadableNumber(b.count) and b.count or 1
+                            if ns.IsReadableNumber(b.income) and b.income > 0 then
+                                pushRow(
+                                    dk,
+                                    "GOLD_FLOW",
+                                    char.name or "?",
+                                    sName,
+                                    "INCOME",
+                                    nil,
+                                    sName,
+                                    cnt,
+                                    nil,
+                                    b.income,
+                                    nil, nil, nil, nil, nil,
+                                    b.income,
+                                    nil, nil,
+                                    ""
+                                )
+                                counts.goldFlow = counts.goldFlow + 1
+                            end
+                            if ns.IsReadableNumber(b.expense) and b.expense > 0 then
+                                pushRow(
+                                    dk,
+                                    "GOLD_FLOW",
+                                    char.name or "?",
+                                    sName,
+                                    "EXPENSE",
+                                    nil,
+                                    sName,
+                                    cnt,
+                                    nil,
+                                    -b.expense,
+                                    nil, nil, nil, nil, nil,
+                                    b.expense,
+                                    nil, nil,
+                                    ""
+                                )
+                                counts.goldFlow = counts.goldFlow + 1
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
     local totalDataRows = #lines - 1
     return {
-        unit = unit,
+        unit = "gold",
         decimalSep = decimalSep,
+        installId = installId,
         rowCount = totalDataRows,
         counts = counts,
         characterCount = #chars,
-        exportsSincePrune = settings.exportsSincePrune,
-        pruneEveryExports = settings.pruneEveryExports,
+        retentionDays = settings.retentionDays or 30,
         totalExportCount = settings.totalExportCount,
         lastExportedAt = settings.lastExportedAt,
         text = (totalDataRows > 0) and table.concat(lines, "\n") or "",

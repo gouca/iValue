@@ -422,6 +422,156 @@ function Inventory:ScanInbox(reason, onComplete)
     return true
 end
 
+function Inventory:ScanOwnedAuctions(reason, onComplete)
+    local useModern = (type(C_AuctionHouse) == "table"
+        and type(C_AuctionHouse.GetNumOwnedAuctions) == "function"
+        and type(C_AuctionHouse.GetOwnedAuctionInfo) == "function")
+    local useClassic = (not useModern
+        and type(GetNumAuctionItems) == "function"
+        and type(GetAuctionItemInfo) == "function")
+
+    if not useModern and not useClassic then
+        return false
+    end
+
+    local scope = "auctions"
+    self.scanTokens[scope] = (self.scanTokens[scope] or 0) + 1
+    local token = self.scanTokens[scope]
+
+    local rawEntries = {}
+    local pendingIDs = {}
+    local pendingCount = 0
+    local numOwned = 0
+    local activeCount = 0
+    local soldSkipped = 0
+
+    if useModern then
+        local okNum, n = pcall(C_AuctionHouse.GetNumOwnedAuctions)
+        if not okNum or not ns.IsReadableNumber(n) then
+            return false
+        end
+        numOwned = n
+
+        for i = 1, numOwned do
+            local okInfo, info = pcall(C_AuctionHouse.GetOwnedAuctionInfo, i)
+            if okInfo and type(info) == "table" then
+                if info.status == 1 then
+                    soldSkipped = soldSkipped + 1
+                else
+                    local itemID = (type(info.itemKey) == "table" and ns.IsReadableNumber(info.itemKey.itemID))
+                        and info.itemKey.itemID or nil
+                    local link = ns.IsReadableString(info.itemLink) and info.itemLink or nil
+                    if not itemID and link then
+                        itemID = tonumber(link:match("item:(%d+)"))
+                    end
+                    local qty = (ns.IsReadableNumber(info.quantity) and info.quantity > 0) and info.quantity or 1
+                    if ns.IsReadableNumber(itemID) then
+                        activeCount = activeCount + 1
+                        local fallbackName = (link and link:match("|h%[(.-)%]|h")) or ("Item #" .. itemID)
+                        local entry = {
+                            itemID = itemID,
+                            link = link,
+                            quantity = qty,
+                            isBound = false,
+                            isConjured = false,
+                            isContainerExcluded = false,
+                            fallbackName = fallbackName,
+                            fallbackQuality = nil,
+                        }
+                        table.insert(rawEntries, entry)
+                        local meta = getCachedItemMetadata(link or itemID)
+                        if not meta and not pendingIDs[itemID] then
+                            pendingIDs[itemID] = true
+                            pendingCount = pendingCount + 1
+                            if C_Item and type(C_Item.RequestLoadItemDataByID) == "function" then
+                                pcall(C_Item.RequestLoadItemDataByID, itemID)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    else
+        local okNum, batchCount = pcall(GetNumAuctionItems, "owner")
+        if not okNum or not ns.IsReadableNumber(batchCount) then
+            return false
+        end
+        numOwned = batchCount
+
+        for i = 1, numOwned do
+            local okInfo, name, _, count, quality, _, _, _, _, _, _, _, _, _, _, _, saleStatus, itemID =
+                pcall(GetAuctionItemInfo, "owner", i)
+            if okInfo then
+                if saleStatus == 1 then
+                    soldSkipped = soldSkipped + 1
+                else
+                    local link = nil
+                    if type(GetAuctionItemLink) == "function" then
+                        local okL, l = pcall(GetAuctionItemLink, "owner", i)
+                        if okL and ns.IsReadableString(l) then
+                            link = l
+                        end
+                    end
+                    if not ns.IsReadableNumber(itemID) and link then
+                        itemID = tonumber(link:match("item:(%d+)"))
+                    end
+                    local qty = (ns.IsReadableNumber(count) and count > 0) and count or 1
+                    if ns.IsReadableNumber(itemID) then
+                        activeCount = activeCount + 1
+                        local fallbackName = ns.IsReadableString(name) and name or ("Item #" .. itemID)
+                        local entry = {
+                            itemID = itemID,
+                            link = link,
+                            quantity = qty,
+                            isBound = false,
+                            isConjured = false,
+                            isContainerExcluded = false,
+                            fallbackName = fallbackName,
+                            fallbackQuality = quality,
+                        }
+                        table.insert(rawEntries, entry)
+                        local meta = getCachedItemMetadata(link or itemID)
+                        if not meta and not pendingIDs[itemID] then
+                            pendingIDs[itemID] = true
+                            pendingCount = pendingCount + 1
+                            if C_Item and type(C_Item.RequestLoadItemDataByID) == "function" then
+                                pcall(C_Item.RequestLoadItemDataByID, itemID)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    local scanState = {
+        token = token,
+        scope = scope,
+        reason = reason or "ah_update",
+        totalSlotsChecked = numOwned,
+        entries = rawEntries,
+        pendingIDs = pendingIDs,
+        pendingCount = pendingCount,
+        failedIDs = {},
+        retryCount = 0,
+        auctionMeta = {
+            activeListings = activeCount,
+            soldSkipped = soldSkipped,
+            totalOwned = numOwned,
+        },
+        onComplete = onComplete,
+    }
+    self.activeScans[scope] = scanState
+
+    if pendingCount == 0 then
+        self:FinalizeScan(scanState)
+    else
+        self:ScheduleAsyncCheck(scope, token)
+    end
+
+    return true
+end
+
 function Inventory:OnItemDataLoadResult(itemID, success)
     if not ns.IsReadableNumber(itemID) then
         return
@@ -599,6 +749,7 @@ function Inventory:FinalizeScan(scanState)
         stats = stats,
         unresolvedItems = unresolved,
         mailMeta = scanState.mailMeta,
+        auctionMeta = scanState.auctionMeta,
     }
 
     if type(scanState.onComplete) == "function" then

@@ -2,6 +2,32 @@
 
 All notable changes to **iValue** are documented in this file.
 
+## [1.2.0] - 2026-12-21
+
+### Added
+- **Gold Flow by Source (`GOLD_FLOW`):** Automatically classifies `PLAYER_MONEY` gains and spending into **Loot**, **Quest**, **Vendor**, **Repair**, **AH**, **Mail**, **Trade**, **Services**, and **Other** daily aggregates for **iValue Auron**.
+- **Explicit `META` Header Row & Per-Install ID:** First export row declares addon version, Gold unit, decimal separator, and a persistent install ID (`IV-XXXXXX`) so **iValue Auron** automatically routes exports to the right WoW account.
+- **19-Column Structured Export:** Promoted `Auctions`, `Transit`, `Missing`, and `Stale` into dedicated numeric columns instead of free-text `Notes`.
+
+### Changed
+- **Safe 30-Day Rolling History:** Replaced the destructive 2-export wipe with safe 30-day rolling retention that never destroys recent snapshots, transactions, item history, or gold flow (and always preserves the latest snapshot per character).
+- **Gold-Only Exports:** Removed the unused Copper export toggle for cleaner, consistent exports into **iValue Auron**.
+
+## [1.1.1] - 2026-12-20
+
+### Fixed
+- Active Auction House listings now refresh automatically when posting or cancelling directly from **Auctionator** (or TSM) tabs without needing to click Blizzard's default Auctions tab.
+- Added throttle-aware background owned-auction querying (`AUCTION_HOUSE_THROTTLED_SYSTEM_READY`) and included Active Auctions in `/iv scan`.
+
+## [1.1.0] - 2026-12-20
+
+### Added
+- Active Auction House listing tracking (`Location = AH`) so posted items stay counted in net worth.
+- Completed Auction House sale tracking (`RecordType = AH_SALE`) from mailbox invoices, including net gold after the 5% AH cut.
+- In-transit alt mail tracking (`Location = Transit`) via `SendMail` until the recipient opens their mailbox.
+- Zero-config 3-tier pricing fallback: **Auctionator -> TradeSkillMaster -> Vendor sell price floor**.
+- Gentle banner tip when any tracked alt has an unscanned bank or mailbox.
+
 ## [1.0.1] - 2026-12-20
 
 ### Fixed

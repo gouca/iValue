@@ -1,7 +1,7 @@
 local ADDON_NAME, ns = ...
 
 ns.NAME = "iValue"
-ns.VERSION = "1.0.1"
+ns.VERSION = "1.2.0"
 
 ns.goldState = {
     settled = false,
@@ -285,11 +285,18 @@ function ns.BuildDiagnosticReport()
         tostring(freshness.minAgeDays)
     ))
     add(string.format(
-        "Bank Open: %s (Last: %s) | Mail Open: %s (Last: %s) | Snapshots: %d | Transactions: %d",
+        "Bank Open: %s (Last: %s) | Mail Open: %s (Last: %s) | AH Open: %s (Last: %s)",
         tostring(ns.Scanner:IsBankAccessible()),
         ns.FormatTimestamp(record and record.lastBankScan or nil),
         tostring(ns.Scanner:IsMailAccessible()),
         ns.FormatTimestamp(record and record.lastMailScan or nil),
+        tostring(ns.Scanner:IsAuctionHouseAccessible()),
+        ns.FormatTimestamp(record and record.lastAuctionScan or nil)
+    ))
+    add(string.format(
+        "Pricing: Auctionator=%s | TSM=%s | Snapshots: %d | Transactions: %d",
+        tostring(ns.Pricing:HasAuctionator()),
+        tostring(ns.Pricing:HasTSM()),
         snapCount,
         txCount
     ))
@@ -338,6 +345,7 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1)
         ns.Database:Init()
         ns.Pricing:Init()
         ns.Inventory:Init()
+        ns.GoldFlow:Init()
         ns.Transactions:Init()
         ns.Scanner:Init()
         ns.UI:Init()
@@ -345,6 +353,7 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1)
 
     elseif event == "PLAYER_LOGIN" then
         ns.Database:EnsureCurrentCharacter("login")
+        ns.Database:PruneOldHistory()
         ns.Pricing:EnsureRegistered()
         ns.Database:RecordDailyItemLedger()
         ns.UI:RefreshIfShown()
@@ -381,10 +390,14 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1)
         ns.Scanner:ScheduleCarriedScan(2.0, "login")
 
     elseif event == "PLAYER_MONEY" then
+        local wasSettled = ns.goldState.settled or ns.goldState.seenMoneyEvent
         ns.goldState.seenMoneyEvent = true
         ns.goldState.settled = true
         ns.Database:EnsureCurrentCharacter("login")
-        ns.Database:UpdateCurrentGold(true)
+        local delta = ns.Database:UpdateCurrentGold(true)
+        if wasSettled and ns.IsReadableNumber(delta) and delta ~= 0 and ns.GoldFlow then
+            ns.GoldFlow:OnMoneyDelta(delta)
+        end
         ns.Scanner:RecordSnapshotIfChanged("money", false)
         ns.UI:RefreshIfShown()
 
